@@ -123,7 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .store(in: &cancellables)
         monitor.refresh()
         updateBarTitle()
-        monitor.fanCapability = monitor.canControlFans   // 风扇能力初始探测
+        monitor.recheckFanCapability()
         settings.$autoClean.removeDuplicates().receive(on: RunLoop.main).sink { enabled in
             CacheCleaner.shared.schedule(enabled: enabled)
         }.store(in: &cancellables)

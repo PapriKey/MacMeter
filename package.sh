@@ -5,15 +5,14 @@ cd "$(dirname "$0")"
 ./build.sh
 app="$PWD/build/MacMeter.app"
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
-name="MacMeter-v${version}-universal"
+name="MacMeter-v${version}-arm64"
 codesign --verify --deep --strict --verbose "$app"
 for executable in "$app/Contents/MacOS/MacMeter" "$app/Contents/Resources/macmeter-fanctl"; do
-    archs=" $(lipo -archs "$executable") "
-    if [[ "$archs" != *" arm64 "* || "$archs" != *" x86_64 "* ]]; then
-        echo "缺少 Universal 架构 $executable ($archs)" >&2
-        exit 1
-    fi
+    [[ "$(lipo -archs "$executable")" == arm64 ]] || exit 1
 done
+backend="$app/Contents/Resources/macmeter-fanctl"
+codesign --verify --strict "$backend"
+test -x "$backend" && test ! -u "$backend" && test -s "$app/Contents/Resources/LICENSE.macfan" || exit 1
 mkdir -p releases
 tmp=$(mktemp -d releases/.pack.XXXXXX)
 trap 'rm -r "$tmp"' EXIT

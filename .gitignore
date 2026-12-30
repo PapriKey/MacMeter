@@ -2,3 +2,5 @@
 /build/
 /releases/
 /Tools/*.iconset/
+
+/Tools/macfan/target/

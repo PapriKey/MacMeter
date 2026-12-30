@@ -320,7 +320,7 @@ extension RootView {
                     MeterBar(fraction: p.swapTotal > 0 ? Double(p.swapUsed) / Double(p.swapTotal) : 0, color: Palette.power)
                 }
             }
-            // 内存清理优化（通过 root 辅助工具执行 purge）
+            // 内存清理优化（通过系统授权执行 purge）
             ModuleCard(title: L("Memory Cleaner"), icon: "wand.and.rays", color: Palette.net) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -330,26 +330,15 @@ extension RootView {
                         }
                         .glassAction()
                         .disabled(monitor.purging || monitor.helperInstalling)
-                        // 安装辅助工具（同一 helper 兼管风扇调速与 purge；点击先弹确认提示）
-                        Button(action: {
-                            helperInstallPurgeAfter = true
-                            showHelperInstallPrompt = true
-                        }) {
-                            Label(L("Install helper"),
-                                  systemImage: monitor.helperInstalling ? "arrow.triangle.2.circlepath" : "arrow.down.circle")
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .glassAction()
-                        .disabled(monitor.helperInstalling)
                         Spacer()
                     }
-                    if monitor.helperInstallResult != nil || monitor.purgeResult != nil {
-                        Text(monitor.purgeResult ?? monitor.helperInstallResult ?? "")
+                    if monitor.purgeResult != nil {
+                        Text(monitor.purgeResult ?? "")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundColor(monitor.purgeResult?.hasPrefix(L("Purge completed")) == true ? Palette.mem : Palette.subGray)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        Text(L("Releases file caches and idle memory pages via the privileged helper. Reclaims memory for the active apps."))
+                        Text(L("Memory purge description"))
                             .font(.system(size: 9.5))
                             .foregroundColor(Palette.faintGray)
                             .fixedSize(horizontal: false, vertical: true)
@@ -417,7 +406,7 @@ extension RootView {
     // 风扇详情
     var fansDetail: some View {
         LazyVStack(spacing: 10) {
-            if let result = monitor.helperInstallResult, !helperInstallPurgeAfter {
+            if let result = monitor.helperInstallResult {
                 HStack {
                     Text(result).font(.caption).foregroundColor(Palette.subGray)
                     if !monitor.helperInstalling && (!monitor.fanCapability || monitor.helperOutdated) {
@@ -428,23 +417,40 @@ extension RootView {
             }
             if !p.fans.isEmpty {
                 let colors = [Palette.cyan, Palette.purple, Palette.mem, Palette.power]
-                ModuleCard(title: L("Current speed"), icon: "waveform", color: Palette.cyan) {
+                ModuleCard(title: L("Current speed"), icon: "waveform", color: Palette.cyan,
+                           accessory: AnyView(
+                    Button {
+                        monitor.recoverFans()
+                    } label: {
+                        Label(L(monitor.restoringFans ? "Checking fans" : "Restore system control"),
+                              systemImage: "arrow.counterclockwise")
+                            .foregroundColor(Palette.navy)
+                    }
+                    .glassAction().controlSize(.small)
+                    .disabled(monitor.restoringFans || monitor.helperInstalling)
+                    .confirmationDialog(L("Restore system control"), isPresented: $monitor.confirmFanRecovery,
+                                        titleVisibility: .visible) {
+                        Button(L("Restore system control")) { monitor.recoverFans(confirmed: true) }
+                        Button(L("Cancel"), role: .cancel) {}
+                    } message: { Text(L("Override manual fans warning")) }
+                )) {
+                    if let message = monitor.recoveryMessage {
+                        Text(message).font(.caption).foregroundColor(Palette.subGray)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     let series = p.fans.enumerated().map { index, fan in
                         TrendChart.Series(.fan(index), fan.name, colors[index % colors.count])
                     }
                     TrendChart(history: p.history, minutes: settings.chartMinutes, series: series)
                 }
-                FanCurveView(monitor: monitor, curve: monitor.curve) {
-                    helperInstallPurgeAfter = false
-                    showHelperInstallPrompt = true
-                }
+                FanCurveView(monitor: monitor, curve: monitor.curve)
                 ModuleCard(title: DetailPage.fans.title, icon: "fanblades", color: Palette.cyan) {
                     ForEach(Array(p.fans.enumerated()), id: \.element.id) { index, fan in
                         if index != 0 { Divider() }
                         let editable = monitor.canEditFan(index)
                         FanControlRow(fan: fan, color: colors[index % colors.count],
                                       editable: editable, owned: monitor.ownsFan(index),
-                                      curveActive: monitor.curve.active) { rpm in
+                                      curveActive: monitor.curve.state == .running) { rpm in
                             monitor.setFanTarget(index: index, rpm: rpm)
                         } onAuto: {
                             monitor.restoreFanAuto(index: index)

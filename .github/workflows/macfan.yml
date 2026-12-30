@@ -1,0 +1,25 @@
+name: Track MacFanControl releases
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 6 * * 1'
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare the latest stable tag with the locked version
+        run: |
+          set -euo pipefail
+          pinned=$(sed -n 's/.*?tag=\(v[0-9.]*\)#.*/\1/p' Tools/macfan/Cargo.lock)
+          latest=$(git ls-remote --tags --refs https://github.com/raminsharifi/MacFanControl.git |
+            sed -nE 's#.*refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -n1)
+          echo "MacFanControl locked $pinned, upstream $latest" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -z "$pinned" || "$latest" != "$pinned" ]]; then
+            echo "::error::Review MacFanControl $latest before changing the privileged backend ($pinned)"
+            exit 1
+          fi

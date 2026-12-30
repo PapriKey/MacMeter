@@ -60,7 +60,6 @@
 "Fan control ready" = "Fan control ready";
 "Install cancelled or failed" = "Install cancelled or failed";
 "Helper not found in app bundle" = "Helper not found in app bundle";
-"Installs a tiny root helper (like Macs Fan Control uses) to unlock fan speed control. Requires admin password once." = "Installs a tiny root helper (like Macs Fan Control uses) to unlock fan speed control. Requires admin password once.";
 "MacMeter needs to install the fan control helper (enter your password)" = "MacMeter needs to install the fan control helper (enter your password)";
 "Install cancelled" = "Install cancelled";
 "Install failed" = "Install failed";
@@ -118,7 +117,6 @@
 "Purging…" = "Purging…";
 "Purge completed — file caches released" = "Purge completed — file caches released";
 "Purge failed" = "Purge failed";
-"Releases file caches and idle memory pages via the privileged helper. Reclaims memory for the active apps." = "Releases file caches and idle memory pages via the privileged helper. Reclaims memory for the active apps.";
 "Update helper" = "Update helper";
 "Chip Power" = "Chip Power";
 "CPU package power" = "CPU package power";
@@ -136,8 +134,6 @@
 "Temperature alert" = "Temperature alert";
 "Launch at login" = "Launch at login";
 "Move the app to /Applications for reliable auto-start" = "Move the app to /Applications for reliable auto-start";
-"Update fan helper (required for Apple Silicon)" = "Update fan helper (required for Apple Silicon)";
-"The installed helper only supports Intel Macs. Click above and enter your password once to upgrade — then fan control works on Apple Silicon." = "The installed helper only supports Intel Macs. Click above and enter your password once to upgrade — then fan control works on Apple Silicon.";
 "Write failed" = "Write failed";
 "Purge completed" = "Purge completed";
 "Hot Zones" = "Hot Zones";
@@ -166,10 +162,8 @@
 "Full / Design" = "Full / Design";
 "Copy install command" = "Copy install command";
 "Install helper" = "Install helper";
-"Install the privileged helper and clear memory caches now?" = "Install the privileged helper and clear memory caches now?";
 "Fan control requires administrator approval. Continue?" = "Changing the fan control helper requires administrator approval. Continue?";
 "Helper installed" = "Helper installed";
-"Install the helper first" = "Install the helper first";
 "Wired" = "Wired";
 "min" = "min";
 "max" = "max";
@@ -251,3 +245,21 @@
 "Fan mode unreadable" = "Cannot read the fan mode. Speed control is unavailable.";
 "System retained fan control" = "The system declined or reclaimed fan control. The curve has stopped.";
 "Update to control system-managed fans" = "Update the helper to recognize system-managed fans.";
+"Estimated speed" = "Estimate";
+"Fan control rejected" = "The system declined manual control. The curve did not start.";
+"Fan mode timeout" = "Manual mode timed out. The request was cancelled.";
+"Fan control reclaimed" = "The system took back fan control. The curve stopped.";
+"Manual fans detected" = "Restore %@ to automatic mode before starting the curve.";
+"Actual RPM" = "Actual";
+"Curve armed" = "Standby";
+"Restore system control" = "Restore Auto";
+"Checking fans" = "Checking…";
+"System control verified" = "All fans are under system control.";
+"Unverified fans" = "Could not confirm automatic control for %@. Check the helper and other fan apps.";
+"Override manual fans warning" = "Manual control or diagnostic mode may belong to another app or a previous session. Quit other fan apps first. Return fans to macOS and clear diagnostic mode?";
+"Authorize fan recovery" = "Restore system fan control and release the diagnostic flag";
+"Authorize MacFanControl" = "MacMeter will use MacFanControl for this session. This may suspend automatic fan control.";
+"MacFanControl busy" = "Stop the other fan control session first.";
+"Diagnostic mode detected" = "Fan diagnostics are active. Click Restore Auto.";
+"Authorize purge" = "Release file caches with the system purge command";
+"Memory purge description" = "Uses the system purge command with administrator approval to release file caches.";

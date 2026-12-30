@@ -3,19 +3,19 @@ import SwiftUI
 struct FanCurveView: View {
     @ObservedObject var monitor: SystemMonitor
     @ObservedObject var curve: FanCurve
-    let requestHelper: () -> Void
-
     var body: some View {
         let temp = monitor.panel.cpuTemp
-        let busy = monitor.panel.fans.contains { $0.mode == .manual }
+        let manual = monitor.panel.fans.filter { $0.mode == .manual }.map(\.name)
         let unknown = monitor.panel.fans.contains { $0.mode == .unknown }
         let supported = monitor.curveSensor != nil && temp != nil && monitor.panel.fans.allSatisfy(\.validRange)
         let canStart = supported && monitor.curveAvailable
+        let controlling = curve.state == .running && !manual.isEmpty && manual.count == monitor.panel.fans.count
+        let status = controlling ? "Curve control" : curve.state == .running ? "Curve armed" : "Preview"
         ModuleCard(title: L("CPU fan curve"), icon: "thermometer", color: Palette.cpu) {
             HStack {
                 Text(temp.map { String(format: "CPU  %.1f °C", $0) } ?? "CPU —")
                 Spacer()
-                Pill(text: curve.active ? L("Enabled") : L("Preview"), color: curve.active ? Palette.mem : Palette.cpu)
+                Pill(text: L(status), color: controlling ? Palette.mem : Palette.cpu)
             }
             .font(.system(size: 13, weight: .semibold)).foregroundColor(Palette.navy)
             CurvePlot(range: curve.range, temperature: temp)
@@ -30,31 +30,34 @@ struct FanCurveView: View {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], alignment: .leading) {
                 ForEach(monitor.panel.fans) { fan in
                     let target = temp.flatMap { curve.range.target(temperature: $0, minRPM: fan.min, maxRPM: fan.max) }
-                    StatColumn(label: fan.name + " · " + L("Curve target"),
-                               value: target.map { String(format: "%.0f RPM", $0) } ?? (supported ? L("Auto") : "—"))
-                }
-                if !curve.active && !monitor.fanCapability {
-                    Button(monitor.fanHelperAction, action: requestHelper).glassAction()
-                        .controlSize(.small).disabled(monitor.helperInstalling)
-                } else {
-                    Button(curve.active ? L("Stop curve") : L("Enable curve")) {
-                        if curve.active { curve.stop() } else { curve.start(monitor: monitor) }
+                    VStack(alignment: .leading, spacing: 3) {
+                        StatColumn(label: fan.name + " · " + L("Actual RPM"),
+                                   value: String(format: "%.0f RPM", fan.rpm))
+                        let value = target.map { String(format: "%.0f", $0) } ?? (supported ? L("Auto") : "—")
+                        Text(L(controlling ? "target" : "Estimated speed") + " " + value)
+                            .font(.caption).monospacedDigit().foregroundColor(Palette.subGray)
+                            .lineLimit(1).minimumScaleFactor(0.82)
                     }
-                    .glassAction().controlSize(.small)
-                    .disabled(!curve.active && !canStart)
                 }
+                Button(L(curve.state == .running ? "Stop curve" : "Enable curve")) {
+                    if curve.state == .running { curve.stop() } else { monitor.startFanCurve() }
+                }
+                .glassAction().controlSize(.small)
+                .disabled(monitor.restoringFans || (curve.state != .running && !canStart))
             }
             Text(L("A higher slope speeds up the fans earlier. 1.0× is linear."))
                 .font(.caption).foregroundColor(Palette.subGray)
-            if let error = curve.error {
-                Text(error).font(.caption).foregroundColor(Palette.tempRed)
-            }
-            if !curve.active && !canStart && !monitor.helperInstalling {
-                if !supported || unknown || busy {
-                    Text(L(!supported ? "Missing sensor or RPM limits" : unknown ? "Fan mode unreadable" : "Manual control detected"))
+            if !curve.active && !monitor.helperInstalling {
+                if monitor.diagnosticActive {
+                    Text(L("Diagnostic mode detected")).font(.caption).foregroundColor(Palette.power)
+                } else if !manual.isEmpty {
+                    Text(String(format: L("Manual fans detected"), manual.joined(separator: ", ")))
                         .font(.caption).foregroundColor(Palette.power)
-                } else if monitor.helperOutdated {
-                    Text(L("Update to control system-managed fans")).font(.caption).foregroundColor(Palette.subGray)
+                } else if let error = curve.error {
+                    Text(error).font(.caption).foregroundColor(Palette.tempRed)
+                } else if !supported || unknown {
+                    Text(L(unknown ? "Fan mode unreadable" : "Missing sensor or RPM limits"))
+                        .font(.caption).foregroundColor(Palette.power)
                 }
             }
         }

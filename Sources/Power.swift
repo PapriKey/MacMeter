@@ -6,12 +6,11 @@ struct PowerInfo {
     struct Chip {
         let watts: Double
         let key: String
-        var estimated: Bool { key != "PCPC" }
-        var label: String { estimated ? L("Chip power (est.)") : L("Chip Power") }
+        var label: String { L("Chip power (est.)") }
 
-        static func read(appleSilicon: Bool, sensor: (String) -> Double?) -> Chip? {
+        static func read(sensor: (String) -> Double?) -> Chip? {
             // Apple Silicon 的热功率为估算值。部分固件会返回常零键，每次都重新判断。
-            let keys = appleSilicon ? ["PHPC", "PZC0", "PHPS"] : ["PCPC"]
+            let keys = ["PHPC", "PZC0", "PHPS"]
             for key in keys {
                 if let w = PowerInfo.validWatts(sensor(key)) { return Chip(watts: w, key: key) }
             }
@@ -42,11 +41,7 @@ struct PowerInfo {
     }
 
     static func readChip() -> Chip? {
-        #if arch(arm64)
-        return Chip.read(appleSilicon: true, sensor: SMC.shared.fixed)
-        #else
-        return Chip.read(appleSilicon: false, sensor: SMC.shared.fixed)
-        #endif
+        return Chip.read(sensor: SMC.shared.fixed)
     }
 
     static func read() -> PowerInfo? {

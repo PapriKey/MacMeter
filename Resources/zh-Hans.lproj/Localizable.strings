@@ -60,7 +60,6 @@
 "Fan control ready" = "风扇调速已就绪";
 "Install cancelled or failed" = "安装已取消或失败";
 "Helper not found in app bundle" = "应用包内未找到辅助工具";
-"Installs a tiny root helper (like Macs Fan Control uses) to unlock fan speed control. Requires admin password once." = "安装一个微型 root 辅助工具（与 Macs Fan Control 同原理）解锁风扇调速，仅需输入一次管理员密码。";
 "MacMeter needs to install the fan control helper (enter your password)" = "MacMeter 需要安装风扇控制辅助工具（请输入开机密码）";
 "Install cancelled" = "安装已取消";
 "Install failed" = "安装失败";
@@ -118,7 +117,6 @@
 "Purging…" = "清理中…";
 "Purge completed — file caches released" = "清理完成，文件缓存已释放";
 "Purge failed" = "清理失败";
-"Releases file caches and idle memory pages via the privileged helper. Reclaims memory for the active apps." = "通过特权辅助工具回收文件缓存与空闲内存页，把内存让给正在使用的应用。";
 "Update helper" = "更新辅助工具";
 "Chip Power" = "芯片功耗";
 "CPU package power" = "CPU 封装实时功耗";
@@ -136,8 +134,6 @@
 "Temperature alert" = "温度告警";
 "Launch at login" = "开机自启";
 "Move the app to /Applications for reliable auto-start" = "建议先把 MacMeter 安装到「应用程序」文件夹，开机自启才稳定生效";
-"Update fan helper (required for Apple Silicon)" = "更新风扇辅助工具（M 系列芯片必需）";
-"The installed helper only supports Intel Macs. Click above and enter your password once to upgrade — then fan control works on Apple Silicon." = "当前安装的是仅支持 Intel 芯片的旧版辅助工具。点击上方按钮并输入一次管理员密码完成升级，升级后 M 系列芯片即可使用风扇调速。";
 "Write failed" = "写入失败";
 "Purge completed" = "清理完成";
 "Hot Zones" = "热区概览";
@@ -166,10 +162,8 @@
 "Full / Design" = "满充容量 / 设计容量";
 "Copy install command" = "复制安装命令";
 "Install helper" = "安装辅助工具";
-"Install the privileged helper and clear memory caches now?" = "安装特权辅助工具并立即清理内存缓存？需要管理员授权。";
 "Fan control requires administrator approval. Continue?" = "更改风扇控制辅助工具需要管理员授权。要继续吗？";
 "Helper installed" = "辅助工具已安装";
-"Install the helper first" = "请先安装辅助工具";
 "Wired" = "联动内存";
 "min" = "最低";
 "max" = "最高";
@@ -251,3 +245,21 @@
 "Fan mode unreadable" = "暂时无法读取风扇模式，已暂停调速。";
 "System retained fan control" = "系统未允许调速或已重新接管，温控已停止。";
 "Update to control system-managed fans" = "请先更新辅助工具，以识别系统自动模式。";
+"Estimated speed" = "预计转速";
+"Fan control rejected" = "系统拒绝切换手动模式，温控未启动。";
+"Fan mode timeout" = "手动模式确认超时，已撤销调速请求。";
+"Fan control reclaimed" = "系统已重新接管风扇，温控已停止。";
+"Manual fans detected" = "%@ 处于手动模式，请先恢复系统自动。";
+"Actual RPM" = "实测";
+"Curve armed" = "温控待命";
+"Restore system control" = "恢复系统自动";
+"Checking fans" = "正在核对…";
+"System control verified" = "已确认全部风扇由系统管理。";
+"Unverified fans" = "%@ 未确认恢复自动，请检查辅助工具和其他调速软件。";
+"Override manual fans warning" = "检测到手动调速或诊断模式，可能来自上次会话或其他软件。请先退出其他调速软件。确认将风扇交回系统并关闭调速诊断模式吗？";
+"Authorize fan recovery" = "将风扇交回系统管理并关闭调速诊断模式";
+"Authorize MacFanControl" = "MacMeter 本次使用 MacFanControl 控制风扇，可能暂停系统自动调速";
+"MacFanControl busy" = "已有风扇控制会话在运行，请先停止它。";
+"Diagnostic mode detected" = "检测到调速诊断模式，请点「恢复系统自动」。";
+"Authorize purge" = "使用系统 purge 命令回收文件缓存";
+"Memory purge description" = "授权后调用系统 purge 命令释放文件缓存。";

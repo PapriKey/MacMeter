@@ -1,0 +1,12 @@
+[package]
+name = "macmeter-macfan"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+macfan = { git = "https://github.com/raminsharifi/MacFanControl", tag = "v0.4.1", default-features = false }
+
+[profile.release]
+lto = true
+strip = true

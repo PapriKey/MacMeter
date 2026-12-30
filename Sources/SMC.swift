@@ -195,16 +195,7 @@ final class SMC {
         return Int(UInt32(b[0]) << 24 | UInt32(b[1]) << 16 | UInt32(b[2]) << 8 | UInt32(b[3]))
     }
 
-    /// FS! 掩码（ui16，bit n = 第 n 个风扇强制手动模式）——仅 Intel 有此键
-    func fanManualMask() -> UInt16? {
-        guard let v = raw("FS! "), v.size >= 2 else { return nil }
-        return UInt16(v.bytes[0]) << 8 | UInt16(v.bytes[1])
-    }
-
     func fanMode(_ index: Int) -> FanMode {
-        if let mask = fanManualMask() {
-            return (mask >> UInt16(index)) & 1 == 1 ? .manual : .automatic
-        }
         for key in [String(format: "F%dMd", index), String(format: "F%dmd", index)] {
             if let v = raw(key) { return FanMode(smcValue: Self.decode(v)) }
         }

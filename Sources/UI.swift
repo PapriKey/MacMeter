@@ -85,6 +85,7 @@ struct ModuleCard<Content: View>: View {
     let icon: String
     let color: Color
     var onOpen: (() -> Void)? = nil
+    var accessory: AnyView? = nil
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -97,6 +98,7 @@ struct ModuleCard<Content: View>: View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(Palette.navy)
                 Spacer()
+                accessory
                 if onOpen != nil {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 13, weight: .bold))
@@ -163,9 +165,6 @@ struct RootView: View {
     @State private var detail: DetailPage?
     /// 安装风扇辅助工具前的确认提示（详情页扩展中也使用，不能 private）
     @State var showHelperInstallPrompt = false
-    /// 从内存清理页发起的安装：装完后自动执行一次 purge
-    @State var helperInstallPurgeAfter = false
-
     var p: PanelState { monitor.panel }
 
     // 保留总览和滚动位置，返回时无需重建所有图表。窗口玻璃不参与移动。
@@ -195,18 +194,16 @@ struct RootView: View {
                             isPresented: $showHelperInstallPrompt,
                             titleVisibility: .visible) {
             Button(helperAction) {
-                monitor.autoPurgeAfterInstall = helperInstallPurgeAfter
                 monitor.installOrUpdateHelper()
             }
             Button(L("Cancel"), role: .cancel) {}
         } message: {
-            Text(helperInstallPurgeAfter ? L("Install the privileged helper and clear memory caches now?")
-                                         : L("Fan control requires administrator approval. Continue?"))
+            Text(L("Fan control requires administrator approval. Continue?"))
         }
     }
 
     private var helperAction: String {
-        helperInstallPurgeAfter ? L("Install helper") : monitor.fanHelperAction
+        monitor.fanHelperAction
     }
 
     private var consolePage: some View {
@@ -261,7 +258,6 @@ struct RootView: View {
             Spacer()
             if d == .fans {
                 Button {
-                    helperInstallPurgeAfter = false
                     showHelperInstallPrompt = true
                 } label: {
                     Label(monitor.helperInstalling ? L("Installing…") : monitor.fanHelperAction,
@@ -273,7 +269,7 @@ struct RootView: View {
                         .navigationGlass(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(monitor.helperInstalling || monitor.curve.active)
+                .disabled(monitor.helperInstalling || monitor.curve.active || monitor.restoringFans)
                 .help(monitor.curve.active ? L("Stop the curve before changing the helper.") : monitor.fanHelperAction)
             }
             if d != .ports && d != .settings { PeriodPicker() }
@@ -602,7 +598,7 @@ struct FanControlRow: View {
         case .unknown: return L("Mode unavailable")
         case .manual:
             if curveActive { return L("Curve control") }
-            return owned ? L("Manual") : L("External control")
+            return L("Manual")
         }
     }
 

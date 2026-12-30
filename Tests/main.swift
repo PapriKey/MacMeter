@@ -6,12 +6,11 @@ func L(_ key: String) -> String { key }
 let chip = PowerInfo.Chip.read
 let bad = [0.0, -1, .nan, .infinity, 0.000001, 65535]
 for value in bad {
-    assert(chip(true, { _ in value }) == nil)
-    assert(chip(true, { $0 == "PHPC" ? value : 4.5 })?.watts == 4.5)
+    assert(chip({ _ in value }) == nil)
+    assert(chip({ $0 == "PHPC" ? value : 4.5 })?.watts == 4.5)
 }
-assert(chip(false, { $0 == "PCPC" ? 7.25 : nil })?.watts == 7.25)
-assert(chip(true, { $0 == "PHPS" ? 6.25 : nil })?.estimated == true)
-assert(chip(true, { $0 == "PHPC" ? 5 : 10 })?.watts == 5)
+assert(chip({ $0 == "PHPS" ? 6.25 : nil })?.key == "PHPS")
+assert(chip({ $0 == "PHPC" ? 5 : 10 })?.watts == 5)
 let load = PowerInfo.systemLoad
 assert(load(14, 12000, true, 12, 2) == 14)
 assert(load(0, 12000, true, 12, 0) == 12)
@@ -145,7 +144,7 @@ let fanMonitor = SystemMonitor()
 fanMonitor.fanCapability = true
 for mode: FanMode in [.system, .automatic, .unknown, .manual] {
     fanMonitor.panel.fans = [FanInfo(name: "Fan 1", rpm: 0, min: 2317, max: 6800, target: nil, mode: mode)]
-    assert(fanMonitor.canEditFan(0) == mode.managedBySystem)
+    assert(fanMonitor.canEditFan(0) == (mode.managedBySystem && fanMonitor.curveSensor != nil))
     assert(!fanMonitor.ownsFan(0))
     assert(!fanMonitor.canEditFan(1))
 }
@@ -153,3 +152,33 @@ fanMonitor.helperInstalling = true
 fanMonitor.panel.fans[0].mode = .system
 assert(!fanMonitor.canEditFan(0))
 print("System, parked, unknown and external fan control checks passed.")
+
+func sampleFan(_ mode: FanMode, rpm: Double = 2400) -> FanInfo {
+    FanInfo(name: "Fan", rpm: rpm, min: 2317, max: 6800, target: nil, mode: mode)
+}
+let parked = sampleFan(.system, rpm: 0)
+let automatic = sampleFan(.automatic)
+let ready = FanCurve.ready
+let spinning = sampleFan(.system, rpm: 310)
+for fans in [[parked, parked], [parked, automatic], [spinning, automatic], [automatic, automatic]] {
+    assert(ready(fans, 67.2))
+}
+assert(!ready([parked, sampleFan(.manual)], 70))
+assert(!ready([parked, sampleFan(.unknown)], 70))
+assert(!ready([], 70))
+for t: Double? in [nil, 0, 95, 105, .nan] {
+    assert(!ready([parked, automatic], t))
+}
+
+let modes: [FanMode] = [.system, .automatic, .manual, .unknown]
+assert(FanRecovery.verify(count: modes.count, mode: { modes[$0] }) == [2,3])
+var sequence: [FanMode] = [.automatic, .manual, .system]
+assert(FanRecovery.verify(count: 1, mode: { _ in sequence.removeFirst() }) == [0])
+let lease = MacFanSession()!
+let path = "/private/tmp/macmeter-" + lease.token
+assert(lease.write([3000, 0]))
+let targetData = try Data(contentsOf: URL(fileURLWithPath: path))
+assert(targetData == Data([0x0B, 0xB8, 0, 0]))
+lease.cancel()
+assert(!FileManager.default.fileExists(atPath: path) && !lease.write([4200, 0]))
+print("MacFanControl readiness, manual targets, cancellation and recovery checks passed.")

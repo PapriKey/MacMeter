@@ -136,31 +136,6 @@ final class SystemMonitor: ObservableObject {
     }
     private(set) var dashboardRevision: UInt = 0
 
-    /// 风扇写入保护期：root helper 写入 SMC 后读回有 2~3 秒延迟，
-    /// 这段时间内 refresh() 读到的是过渡态旧值（forced 仍为 false / target 仍为旧值）。
-    /// 若不加保护，过渡帧会把用户刚拖好的草稿覆盖掉，滑块出现"闪回最左端"。
-    /// 同时记录期望的手动/自动状态，使调速与恢复自动两条路径都能保持 UI 一致。
-    private struct FanWriteGuard {
-        let until: TimeInterval
-        let forced: Bool
-        let target: Double
-    }
-    private var fanWriteGuards: [String: FanWriteGuard] = [:]
-
-    /// 读取保护状态；过期条目顺手清理，避免字典无限增长。
-    private func fanWriteGuard(_ id: String) -> FanWriteGuard? {
-        guard let g = fanWriteGuards[id] else { return nil }
-        if Date().timeIntervalSince1970 < g.until { return g }
-        fanWriteGuards[id] = nil
-        return nil
-    }
-
-    private func guardFanWrite(_ id: String, forced: Bool, target: Double) {
-        fanWriteGuards[id] = FanWriteGuard(
-            until: Date().timeIntervalSince1970 + 3.5,
-            forced: forced, target: target)
-    }
-
     /// 菜单栏专用数据（非响应式，不触发任何重绘）
     private(set) var barCPU: Double?
     private(set) var barMemFrac: Double = 0
@@ -200,12 +175,24 @@ final class SystemMonitor: ObservableObject {
     let curve = FanCurve()
     private var curveActivity: AnyCancellable?
     var curveSensor: String? {
-        guard let key = primaryTempKey, ["TCMb", "TCXC"].contains(key) else { return nil }
-        return key
+        primaryTempKey == "TCMb" ? primaryTempKey : nil
+    }
+    private var diagnosticFlag: Double?
+    var diagnosticActive: Bool { diagnosticFlag == 1 }
+
+    func startFanCurve() {
+        guard !restoringFans, !curve.active, SettingsStore.shared.isEnabled(.fans), let sensor = curveSensor else { return }
+        var current = panel
+        current.fans = refreshFans()
+        current.cpuTemp = smc.temperature(sensor)
+        panel = current
+        guard curveAvailable else { return }
+        recoveryMessage = nil
+        curve.start(count: current.fans.count)
     }
     var curveAvailable: Bool {
-        fanCapability && helperInstalled && !helperInstalling && !panel.fans.isEmpty &&
-            panel.fans.allSatisfy { $0.validRange && $0.mode.managedBySystem } && controlledFans.isEmpty
+        !curve.active && !restoringFans && !diagnosticActive && fanCapability && !helperInstalling &&
+            curveSensor != nil && FanCurve.ready(fans: panel.fans, temperature: panel.cpuTemp)
     }
     private var lastCPULoad: [(used: Int, total: Int)] = []
     private var lastCPUSums: (user: Int, system: Int, total: Int) = (0, 0, 0)
@@ -232,22 +219,9 @@ final class SystemMonitor: ObservableObject {
     /// 风扇静态元数据缓存（name/min/max 不会变化，只读一次）
     private var fanStaticCache: [Int: (name: String, min: Double, max: Double)] = [:]
 
-    // Intel Mac 常见温度键（部分为隐藏键，必须直接按名读取）
     private let tempCandidates: [(key: String, label: String)] = [
-        ("TC0P", "CPU"), ("TC0D", "CPU"), ("TC0H", "CPU"), ("TC0E", "CPU"), ("TC0F", "CPU"),
-        ("TC0C", "CPU Core"), ("TC1C", "CPU Core"), ("TC2C", "CPU Core"), ("TC3C", "CPU Core"),
-        ("TC4C", "CPU Core"), ("TC5C", "CPU Core"), ("TC6C", "CPU Core"), ("TC7C", "CPU Core"),
-        ("TCXC", "CPU"), ("TCSA", "CPU"), ("TCGC", "GPU"),
-        ("TG0P", "GPU"), ("TG0D", "GPU"), ("TG0H", "GPU"),
-        ("TM0P", "Memory"), ("TM0S", "Memory"),
-        ("TA0P", "Ambient"), ("TA0V", "Ambient"), ("TA1P", "Ambient"),
-        ("TB1T", "Battery"), ("TB2T", "Battery"), ("TB0P", "Battery"),
-        ("TN0P", "Mainboard"), ("TN0D", "Mainboard"),
-        ("TS0P", "Palm Rest"), ("TS1P", "Palm Rest"),
-        ("TW0P", "Wireless"), ("TP0P", "Power"),
-    ]
-    // Apple Silicon（M1/M2/M3/M4）常见温度键
-    private let tempCandidatesAS: [(key: String, label: String)] = [
+        ("TCMb", "CPU"), ("TB1T", "Battery"), ("TB2T", "Battery"), ("TB0P", "Battery"),
+        ("TM0P", "Memory"), ("TM0S", "Memory"), ("TP0P", "Power"),
         ("Tp01", "CPU Core"), ("Tp02", "CPU Core"), ("Tp03", "CPU Core"), ("Tp04", "CPU Core"),
         ("Tp05", "CPU Core"), ("Tp06", "CPU Core"), ("Tp07", "CPU Core"), ("Tp08", "CPU Core"),
         ("Tp09", "CPU Core"), ("Tp10", "CPU Core"), ("Tp11", "CPU Core"), ("Tp12", "CPU Core"),
@@ -264,8 +238,14 @@ final class SystemMonitor: ObservableObject {
     init() {
         detectTempKeys()
         // 仅启停时刷新手动控制区，拖动斜率时只更新温控卡片。
-        curveActivity = curve.$active.dropFirst().sink { [weak self] _ in
+        curveActivity = curve.$state.dropFirst().sink { [weak self] state in
             self?.objectWillChange.send()
+            if state == .idle {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, !self.restoringFans, self.activeDetail == "fans" else { return }
+                    self.panel.fans = self.refreshFans()
+                }
+            }
         }
     }
 
@@ -273,7 +253,7 @@ final class SystemMonitor: ObservableObject {
         guard smc.opened else { return }
         var found: [(key: String, label: String)] = []
         var seen = Set<String>()
-        for c in (tempCandidates + tempCandidatesAS) where smc.temperature(c.key) != nil && !seen.contains(c.key) {
+        for c in tempCandidates where smc.temperature(c.key) != nil && !seen.contains(c.key) {
             found.append((c.key, c.label))
             seen.insert(c.key)
         }
@@ -289,9 +269,7 @@ final class SystemMonitor: ObservableObject {
         }
         tempKeys = found
         zoneKeys = found.filter { Self.zoneLabels.contains($0.label) }
-        // 菜单栏温度键：TCXC = CPU 封装 PECI 数字温度（实时响应最快最准）
-        // > Apple Silicon 芯片平均温度 > 核心温度键 > 其他 CPU 键；TC0P 是散热器近端温度有滞后，仅作最后兜底
-        primaryTempKey = ["TCXC", "TCMb", "TC1C", "TC2C"].first(where: seen.contains)
+        primaryTempKey = seen.first(where: { $0 == "TCMb" })
             ?? found.first(where: { $0.label == "CPU Core" })?.key
             ?? found.first(where: { $0.label == "CPU" && $0.key != "TC0P" })?.key
             ?? found.first(where: { $0.label == "CPU" })?.key
@@ -386,13 +364,12 @@ final class SystemMonitor: ObservableObject {
         // 风扇：菜单栏需要 或 面板模块开启
         var fanSpeeds: [Double] = []
         if (bar.contains("fan") || settings.isEnabled(.fans)), hasFans {
-            // 性能：面板关闭时只读 RPM（barOnly 跳过 F?Tg / 手动掩码——菜单栏用不到，
-            // Intel 取样显示这两个调用占刷新耗时的约 3/4）
-            let fans = refreshFans(barOnly: !uiActive || activeDetail != "fans")
+            let fans = refreshFans(barOnly: !(uiActive && activeDetail == "fans"))
             fanSpeeds = fans.map(\.rpm)
             barFanRPM = fanSpeeds.first
             if uiActive { p.fans = fans }
         } else {
+            if curve.active { curve.stop() }
             barFanRPM = nil
             if uiActive { p.fans = [] }
         }
@@ -783,6 +760,7 @@ final class SystemMonitor: ObservableObject {
         // 首次启动 SMC 偶发打开失败：立即重试打开，而不是直接放弃（否则风扇卡片永远不出现）
         if !smc.opened { smc.ensureOpen() }
         guard smc.opened else { return unavailableFans }
+        if !barOnly { diagnosticFlag = smc.fixed("Ftst") }
         func readAll() -> [FanInfo] {
             let n = smc.fanCount()
             guard n > 0 else { return [] }
@@ -802,22 +780,11 @@ final class SystemMonitor: ObservableObject {
                 } else {
                     return []
                 }
-                // 安全防御：过滤手动→自动切换过渡期的畸形低转速（如 348/369）。
-                // ⚠️ Apple Silicon 的 flt 读数会有 ±1~2 RPM 抖动（实测 F0Ac=999 / F0Mn=1000），
-                //    不能再用严格 >= min，否则 M 系列风扇永远被判无效而不显示。
-                //    保留 10% 容差：既能容纳抖动，又能挡住过渡期异常值。
-                if rpm > 0, base.min > 0, rpm < base.min * 0.9 { return [] }
-                var mode: FanMode = barOnly ? .unknown : smc.fanMode(i)
+                // 最低设定转速约束写入目标。起转阶段实际转速可以更低，仍需读取模式。
+                let mode: FanMode = barOnly ? .unknown : smc.fanMode(i)
                 var target: Double?
-                if !barOnly, let pending = fanWriteGuard(base.name), mode != .unknown {
-                    mode = pending.forced ? .manual : .automatic
-                    if pending.forced { target = pending.target }
-                } else if mode == .manual {
-                    if let value = smc.fanTarget(i), value >= base.min, value <= base.max {
-                        target = value
-                    }
-                } else if mode.managedBySystem {
-                    controlledFans.remove(i)
+                if mode == .manual, let value = smc.fanTarget(i), value >= base.min, value <= base.max {
+                    target = value
                 }
                 result.append(FanInfo(name: base.name, rpm: rpm, min: base.min, max: base.max,
                                       target: target, mode: mode))
@@ -842,88 +809,27 @@ final class SystemMonitor: ObservableObject {
 
     // MARK: 风扇控制辅助工具，实际可写性由固件决定
 
-    static let helperPath = "/usr/local/bin/macmeter-fanctl"
-
-    var helperInstalled: Bool {
-        FileManager.default.isExecutableFile(atPath: Self.helperPath)
-    }
-
-    // 已安装但版本过低时提供更新，而非重复安装。
     var fanHelperAction: String {
-        if !helperInstalled { return L("Install helper") }
+        if !FileManager.default.fileExists(atPath: MacFanSession.installed) { return L("Install helper") }
         return helperOutdated ? L("Update helper") : L("Reinstall helper")
     }
 
-    @discardableResult
-    static func runHelper(_ args: [String]) -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: helperPath)
-        p.arguments = args
-        // 干净环境：防止继承 WorkBuddy/终端的沙箱代理变量导致 exec 被拦截
-        p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/Users/" + NSUserName()]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = Pipe()
-        do {
-            try p.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            return p.terminationStatus == 0 ? String(data: data, encoding: .utf8) : nil
-        } catch { return nil }
-    }
-
-    /// 调速需要带有温控会话支持的辅助工具。
-    private var _canControlFans: Bool?
-    /// 发布给 UI 的能力标志（安装辅助工具后更新）
-    @Published var fanCapability: Bool = false
-    /// 旧版辅助工具无法区分系统接管、外部手动与未识别的模式。
+    @Published var fanCapability = false
     @Published var helperOutdated = false
-
-    var canControlFans: Bool {
-        guard hasFans else { return false }
-        if let c = _canControlFans { return c }
-        let isAS = isAppleSilicon
-        if helperInstalled, let status = Self.runHelper(["status"]) {
-            let flags = status.split(whereSeparator: { $0.isWhitespace })
-            helperOutdated = !flags.contains("curve=3")
-            guard !helperOutdated else {
-                _canControlFans = false
-                return false
-            }
-            NSLog("[MacMeter] 风扇控制: 辅助工具可用\(isAS ? " (Apple Silicon)" : "")")
-            _canControlFans = true
-            return true
-        }
-        // 能力探测只读取状态，避免在启动时写入 FS!。
-        _canControlFans = false
-        return false
-    }
-
-    var isAppleSilicon: Bool {
-        var flag: Int32 = 0
-        var size = MemoryLayout.size(ofValue: flag)
-        return sysctlbyname("hw.optional.arm64", &flag, &size, nil, 0) == 0 && flag == 1
-    }
-
     func recheckFanCapability() {
-        _canControlFans = nil
-        helperOutdated = false
-        fanCapability = canControlFans
+        fanCapability = MacFanSession.bundled != nil
+        helperOutdated = FileManager.default.fileExists(atPath: MacFanSession.installed) && !MacFanSession.installedIsCurrent
     }
 
-    /// 内存清理：通过 root 辅助工具执行 /usr/sbin/purge（回收空闲页与文件缓存）
     @Published var purging = false
     @Published var purgeResult: String?
 
     /// 辅助工具安装/更新（osascript admin 一次性授权）
     @Published var helperInstalling = false
     @Published var helperInstallResult: String?
-    /// 从内存清理入口触发更新时，装好自动执行一次清理
-    var autoPurgeAfterInstall = false
-
     func installOrUpdateHelper() {
-        guard !helperInstalling, !curve.active else { return }
-        guard let src = Bundle.main.path(forResource: "macmeter-fanctl", ofType: nil) else {
+        guard !restoringFans, !helperInstalling, !curve.active else { return }
+        guard let src = MacFanSession.bundled else {
             helperInstallResult = "应用包内未找到辅助工具，请重新安装 MacMeter"
             return
         }
@@ -934,7 +840,7 @@ final class SystemMonitor: ObservableObject {
             let script = """
             on run argv
                 set srcPath to quoted form of (item 1 of argv)
-                set cmd to "/bin/mkdir -p /usr/local/bin && /usr/bin/install -o root -g wheel -m 4755 " & srcPath & " /usr/local/bin/macmeter-fanctl"
+                set cmd to "/bin/mkdir -p /usr/local/bin && /usr/bin/install -o root -g wheel -m 755 " & srcPath & " /usr/local/bin/macmeter-fanctl"
                 do shell script cmd with prompt "MacMeter 需要安装辅助工具（请输入开机密码）" with administrator privileges
             end run
             """
@@ -952,34 +858,27 @@ final class SystemMonitor: ObservableObject {
             DispatchQueue.main.async {
                 self.helperInstalling = false
                 self.recheckFanCapability()
-                self.helperInstallResult = ok ? L("Helper installed") : L("Install cancelled or failed")
-                if ok && self.autoPurgeAfterInstall {
-                    self.autoPurgeAfterInstall = false
-                    self.purgeMemory()
-                }
+                self.helperInstallResult = ok && MacFanSession.installedIsCurrent
+                    ? L("Helper installed") : L("Install cancelled or failed")
             }
         }
     }
 
     /// 授权弹窗失败时的备用方案：把等价的安装命令复制到剪贴板，用户可在终端手动执行
     func copyHelperInstallCommand() {
-        guard let src = Bundle.main.path(forResource: "macmeter-fanctl", ofType: nil) else { return }
+        guard let src = MacFanSession.bundled else { return }
         let path = src.replacingOccurrences(of: "'", with: "'\\''")
-        let cmd = "sudo /bin/mkdir -p /usr/local/bin && sudo /usr/bin/install -o root -g wheel -m 4755 '\(path)' /usr/local/bin/macmeter-fanctl"
+        let cmd = "sudo /bin/mkdir -p /usr/local/bin && sudo /usr/bin/install -o root -g wheel -m 755 '\(path)' /usr/local/bin/macmeter-fanctl"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
     }
 
     func purgeMemory() {
         guard !purging else { return }
-        guard helperInstalled else {
-            purgeResult = L("Install the helper first")
-            return
-        }
         purging = true
         purgeResult = L("Purging…")
         DispatchQueue.global(qos: .userInitiated).async {
-            let ok = Self.runHelper(["purge"]) != nil
+            let ok = MacFanSession.runAuthorized("/usr/sbin/purge", prompt: L("Authorize purge")) == 0
             DispatchQueue.main.async {
                 self.purging = false
                 self.purgeResult = ok ? L("Purge completed — file caches released")
@@ -988,57 +887,91 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    func ownsFan(_ index: Int) -> Bool { controlledFans.contains(index) }
+    func ownsFan(_ index: Int) -> Bool {
+        curve.targets.indices.contains(index) && curve.targets[index] > 0
+    }
 
     func canEditFan(_ index: Int) -> Bool {
-        guard fanCapability, !helperInstalling, !curve.active, panel.fans.indices.contains(index) else { return false }
+        guard !restoringFans, !helperInstalling, fanCapability, curveSensor != nil, curve.state != .running,
+              !diagnosticActive || curve.state == .manual, panel.fans.indices.contains(index) else { return false }
         let fan = panel.fans[index]
         return fan.validRange && (fan.mode.managedBySystem || (fan.mode == .manual && ownsFan(index)))
     }
 
-    /// 设置风扇目标转速（须在 min~max 区间内）
     @discardableResult
     func setFanTarget(index: Int, rpm: Double) -> Bool {
-        guard canEditFan(index), helperInstalled else { return false }
+        panel.fans = refreshFans()
+        guard canEditFan(index), let sensor = curveSensor, let temp = smc.temperature(sensor),
+              (5..<95).contains(temp), rpm.isFinite, (100...16000).contains(rpm) else { return false }
         let info = panel.fans[index]
-        guard info.validRange, rpm >= info.min, rpm <= info.max, rpm.isFinite, rpm <= 16000,
-              ownsFan(index) || smc.fanMode(index).managedBySystem else { return false }
-        let ok = Self.runHelper([ownsFan(index) ? "adjust" : "set", "\(index)", "\(Int(rpm.rounded()))"]) != nil
-        if ok {
-            // 写入成功后 SMC 读回仍滞后，先钉住期望状态；
-            // 紧随的 refresh() 会读到过渡态旧值，由保护期挡在 UI 之外。
-            controlledFans.insert(index)
-            guardFanWrite(info.name, forced: true, target: rpm)
-        }
-        refresh()
-        return ok
+        guard info.validRange, rpm >= info.min, rpm <= info.max,
+              curve.state == .manual || panel.fans.allSatisfy({ $0.mode.managedBySystem }) else { return false }
+        recoveryMessage = nil
+        return curve.setManual(index: index, rpm: UInt16(rpm.rounded()), count: panel.fans.count)
     }
 
-    /// 恢复风扇自动模式
     @discardableResult
     func restoreFanAuto(index: Int) -> Bool {
-        guard !curve.active, !helperInstalling, fanCapability, helperInstalled,
-              panel.fans.indices.contains(index), ownsFan(index) else { return false }
-        let info = panel.fans[index]
-        let ok = Self.runHelper(["auto", "\(index)"]) != nil
-        if ok {
-            // 恢复自动只钉住「自动」徽章（防止过渡帧闪回手动），
-            controlledFans.remove(index)
-            guardFanWrite(info.name, forced: false, target: info.rpm)
-        }
-        refresh()
-        return ok
+        guard !restoringFans, curve.state == .manual, ownsFan(index) else { return false }
+        return curve.setManual(index: index, rpm: 0, count: panel.fans.count)
     }
 
-    private var controlledFans = Set<Int>()
+    @Published private(set) var restoringFans = false
+    @Published private(set) var recoveryMessage: String?
+    @Published var confirmFanRecovery = false
+    private var pendingRecovery = Set<Int>()
 
-    /// 仅恢复本次运行中由 MacMeter 手动设置的风扇。
-    func restoreAllFansOnExit() {
-        curve.stop()
-        for index in controlledFans {
-            if helperInstalled { _ = Self.runHelper(["auto", "\(index)"]) }
+    // 先关闭会话，等子进程完成自己的清理，再按硬件读数决定是否需要写入。
+    func recoverFans(confirmed: Bool = false) {
+        guard !restoringFans, !helperInstalling else { return }
+        let allowed = confirmed ? pendingRecovery : []
+        pendingRecovery = []
+        recoveryMessage = nil
+        restoringFans = true
+        curve.stopAndVerify { [weak self] in
+            guard let self = self else { return }
+            let fans = self.refreshFans()
+            self.panel.fans = fans
+            let manual = Set(fans.indices.filter { fans[$0].mode == .manual })
+            let diagnostic = self.diagnosticFlag
+            let needsRestore = diagnostic == 1 || !manual.isEmpty
+            if needsRestore && (!confirmed || !manual.isSubset(of: allowed)) {
+                self.pendingRecovery = manual
+                self.restoringFans = false
+                self.confirmFanRecovery = true
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = needsRestore ? MacFanSession.authorized(["restore"]) : 0
+                let reader = SMC()
+                let failed = FanRecovery.verify(count: fans.count, mode: reader.fanMode)
+                DispatchQueue.main.async {
+                    let current = self.refreshFans()
+                    self.panel.fans = current
+                    self.restoringFans = false
+                    let missing = fans.indices.filter { failed.contains($0) ||
+                        !current.indices.contains($0) || !current[$0].mode.managedBySystem }
+                    let flag = self.diagnosticFlag
+                    if result != 0 || flag == 1 || (diagnostic != nil && flag != 0) ||
+                        fans.isEmpty || current.count != fans.count {
+                        self.recoveryMessage = L("Check automatic fan control")
+                    } else if missing.isEmpty {
+                        self.curve.clearError()
+                        self.recoveryMessage = L("System control verified")
+                    } else {
+                        self.recoveryMessage = String(format: L("Unverified fans"),
+                            missing.map { fans[$0].name }.joined(separator: ", "))
+                    }
+                    let message = self.recoveryMessage
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                        if self.recoveryMessage == message { self.recoveryMessage = nil }
+                    }
+                }
+            }
         }
     }
+
+    func restoreAllFansOnExit() { curve.stop() }
 
     // MARK: 网络（sysctl NET_RT_IFLIST2）
 
