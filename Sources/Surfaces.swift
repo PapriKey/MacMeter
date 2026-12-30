@@ -64,6 +64,7 @@ struct GlassHoverStyle<S: Shape>: ButtonStyle {
     }
 }
 
+// 指针只刷新当前控件背后的反光层，避免连带重绘读数和历史图表。
 private struct InteractiveGlass<S: Shape>: ViewModifier {
     let shape: S
     var persistent = false
@@ -71,27 +72,64 @@ private struct InteractiveGlass<S: Shape>: ViewModifier {
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var opaque
-    @State private var hovering = false
+    @State private var pointer: CGPoint?
 
     func body(content: Content) -> some View {
-        let active = enabled && (hovering || pressed)
-        content
+        let active = enabled && (pointer != nil || pressed)
+        let surface = content
             .contentShape(shape)
             .background {
                 if #available(macOS 26, *), !opaque {
-                    let idle: Glass = persistent ? .clear.interactive() : .identity
-                    Color.clear.glassEffect(active ? .clear.tint(.accentColor.opacity(0.17)).interactive() : idle, in: shape)
-                } else {
-                    if persistent { shape.fill(.ultraThinMaterial) }
-                    shape.fill(Color.accentColor.opacity(active ? 0.12 : 0))
+                    Color.clear.glassEffect(persistent || active ? .clear.interactive() : .identity, in: shape)
+                } else if persistent {
+                    shape.fill(.ultraThinMaterial)
+                }
+                if active {
+                    GlassReflection(shape: shape, pointer: pointer)
+                        .transition(.opacity)
                 }
             }
-            .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
+            .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
             .opacity(enabled ? 1 : 0.55)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: active)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: active)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: pressed)
-            .onHover { hovering = $0 }
-            .onDisappear { hovering = false }
+            .onDisappear { pointer = nil }
+        if #available(macOS 13, *), !reduceMotion, !opaque {
+            surface.onContinuousHover { phase in
+                switch phase {
+                case .active(let point): pointer = point
+                case .ended: pointer = nil
+                }
+            }
+        } else {
+            surface.onHover { pointer = $0 ? .zero : nil }
+        }
+    }
+}
+
+private struct GlassReflection<S: Shape>: View {
+    let shape: S
+    let pointer: CGPoint?
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let dark = scheme == .dark
+        shape.fill(.white.opacity(dark ? 0.07 : 0.26))
+            .shadow(color: .black.opacity(dark ? 0.22 : 0.14), radius: 4, y: 2)
+        Canvas { context, size in
+            let bounds = CGRect(origin: .zero, size: size)
+            let path = shape.path(in: bounds)
+            let center = pointer ?? CGPoint(x: size.width * 0.35, y: 0)
+            let radius = min(135, max(32, size.height * 1.2))
+            // 玻璃边缘接近光源处更亮。所有光照都在文字和图表下方。
+            context.clip(to: path)
+            context.fill(path, with: .radialGradient(
+                Gradient(colors: [.white.opacity(dark ? 0.24 : 0.88), .white.opacity(dark ? 0.04 : 0.09)]),
+                center: center, startRadius: 0, endRadius: radius))
+            context.stroke(path, with: .radialGradient(
+                Gradient(colors: [.white, .white.opacity(dark ? 0.14 : 0.42)]),
+                center: center, startRadius: 0, endRadius: radius), lineWidth: 2.6)
+        }
     }
 }
 
