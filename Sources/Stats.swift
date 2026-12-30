@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Combine
 import IOKit
 import IOKit.ps
 import UserNotifications
@@ -31,7 +32,7 @@ struct ProcTaskInfo {
 
 // MARK: - 数据模型
 
-struct SensorReading: Identifiable {
+struct SensorReading: Identifiable, Equatable {
     var id: String { key }
     let key: String
     let label: String
@@ -48,6 +49,7 @@ struct FanInfo: Identifiable, Equatable {
     var target: Double?
     /// 是否处于手动模式（FS! 位掩码）
     var forced: Bool
+    var validRange: Bool { min >= 100 && max > min && max <= 16000 }
 }
 
 struct BatteryInfo {
@@ -62,160 +64,9 @@ struct BatteryInfo {
     let designMah: Int?        // 设计容量 mAh
 }
 
-// MARK: - 芯片信息（Intel / Apple Silicon 通用）
-
-struct ChipInfo {
-    let brand: String      // 展示名：Intel Core i5-7267U / Apple M4
-    let modelID: String    // 机器码：MacBookPro14,2 / Mac16,10
-    let modelName: String  // 可读型号：MacBook Pro 13英寸 2017（四个雷雳3端口）
-    let shortName: String  // 菜单栏短名：i5-7267U / M4
-
-    static func read() -> ChipInfo {
-        func sysctlStr(_ name: String) -> String {
-            var size = 0
-            sysctlbyname(name, nil, &size, nil, 0)
-            guard size > 1 else { return "" }
-            var buf = [CChar](repeating: 0, count: size)
-            sysctlbyname(name, &buf, &size, nil, 0)
-            return String(cString: buf)
-        }
-        let raw = sysctlStr("machdep.cpu.brand_string")
-        let model = sysctlStr("hw.model")
-        let brand: String
-        var short: String
-        if raw.hasPrefix("Apple") {
-            brand = raw                                    // "Apple M4"
-            short = String(raw.dropFirst("Apple ".count))  // "M4"
-        } else {
-            // "Intel(R) Core(TM) i5-7267U CPU @ 3.10GHz" → "Intel Core i5-7267U"
-            brand = raw
-                .replacingOccurrences(of: "(R)", with: "")
-                .replacingOccurrences(of: "(TM)", with: "")
-                .replacingOccurrences(of: " CPU", with: "")
-                .replacingOccurrences(of: "@", with: "")
-                .replacingOccurrences(of: "  ", with: " ")
-                .trimmingCharacters(in: .whitespaces)
-            if let r = brand.range(of: #"i\d-\w+"#, options: .regularExpression) {
-                short = String(brand[r])                   // "i5-7267U"
-            } else {
-                short = String(brand.prefix(24))
-            }
-        }
-        return ChipInfo(brand: brand, modelID: model,
-                        modelName: DeviceModels.displayName(for: model), shortName: short)
-    }
-}
-
-// MARK: - 功耗信息（AppleSmartBattery：系统功耗 / 适配器功率电压电流）
-
-// MARK: - 功耗信息（三层数据源，覆盖所有 Mac 硬件形态）
-//
-// ① SMC PCPC —— 芯片（CPU 封装）实时功耗
-// ② SMC PSTR —— 系统总实时功耗（台式机/无电池设备唯一可用源）
-// ③ AppleSmartBattery —— 电池电压×电流（笔记本插电满电时≈0）+ 适配器功率/电压/电流
-// Mac mini / Mac Studio（无电池）只走 ①②，笔记本三层全有。
-
-struct PowerInfo {
-    /// 性能：芯片功耗键在本机型上一旦命中就缓存，避免每 tick 重试不存在的 PCPC/PHPC/PPMR
-    private static var chipKeyHit: String?
-    private static let chipKeyCandidates = ["PCPC", "PHPC", "PPMR"]
-
-    let chipWatts: Double?        // SMC PCPC 芯片封装功耗
-    let smcSystemWatts: Double?   // SMC PSTR 系统总功耗
-    let systemWatts: Double?      // 电池口径 |V×A|（笔记本）
-    let adapterWatts: Double?     // 适配器额定功率
-    let adapterVolts: Double?     // 适配器电压 V
-    let adapterAmps: Double?      // 适配器电流 A
-    let batteryVolts: Double?     // 电池电压 V
-    let batteryAmps: Double?      // 电池电流 A（负=放电）
-    let charging: Bool
-    let onAC: Bool
-    let hasBattery: Bool
-
-    static func read() -> PowerInfo? {
-        // ① ② SMC 功率键（读不到说明机型不支持，对应行自动隐藏）
-        // ⚠️ Apple Silicon 没有 Intel 的 PCPC（芯片封装功耗），实测候选：
-        //    PHPC ≈ 10W（P-cluster 历史功耗），PPMR ≈ 12W，PP0b/PPbb/PP1b 为各簇功耗。
-        //    按优先级取第一个有效值，保证 M 系列「Chip Power」不会空白。
-        let chip: Double?
-        if let hit = chipKeyHit {
-            chip = SMC.shared.fixed(hit)           // 已命中机型：单次读取
-        } else {
-            // 首次探测：顺序试候选，命中即记录键名，后续 tick 直接读该键
-            var found: (key: String, value: Double)?
-            for k in chipKeyCandidates {
-                if let v = SMC.shared.fixed(k) { found = (k, v); break }
-            }
-            chipKeyHit = found?.key
-            chip = found?.value
-        }
-        let sysSMC = SMC.shared.fixed("PSTR")
-
-        // ③ AppleSmartBattery（笔记本才有；Mac mini/Studio 无此服务）
-        var adapterW: Double?
-        var adapterV: Double?
-        var adapterA: Double?
-        var batV: Double?
-        var batA: Double?
-        var charging = false
-        var onAC = false
-        var hasBattery = false
-        var sysVA: Double?
-
-        var iter: io_iterator_t = 0
-        if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"), &iter) == KERN_SUCCESS {
-            defer { IOObjectRelease(iter) }
-            let entry = IOIteratorNext(iter)
-            if entry != 0 {
-                defer { IOObjectRelease(entry) }
-                func propI(_ k: String) -> Int? {
-                    guard let cf = IORegistryEntryCreateCFProperty(entry, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else { return nil }
-                    return cf as? Int
-                }
-                func propB(_ k: String) -> Bool? {
-                    guard let cf = IORegistryEntryCreateCFProperty(entry, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else { return nil }
-                    return cf as? Bool
-                }
-                let v = propI("Voltage")     // mV
-                let a = propI("Amperage")    // mA（负=放电）
-                let adapter = IORegistryEntryCreateCFProperty(entry, "AdapterDetails" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any]
-                adapterW = (adapter?["Watts"] as? Int).map(Double.init)
-                adapterV = (adapter?["Voltage"] as? Int).map { Double($0) / 1000.0 }
-                adapterA = (adapter?["Current"] as? Int).map { Double($0) / 1000.0 }
-                charging = propB("IsCharging") ?? false
-                onAC = propB("ExternalConnected") ?? false
-                // Mac mini / Mac Studio 上 AppleSmartBattery 是一个空壳服务
-                // （Voltage=0、Amperage=0、AdapterDetails 只有 FamilyCode=0），
-                // 不能当成真电池，否则面板会显示一行全空的电源信息。
-                hasBattery = (v ?? 0) > 0 || adapterW != nil || ((adapter?["Voltage"] as? Int) ?? 0) > 0
-                if let v = v, let a = a {
-                    let w = abs(Double(v) * Double(a)) / 1_000_000.0
-                    sysVA = w >= 0.1 ? w : nil   // 满电静置时电流≈0，无意义则不显示
-                    batV = Double(v) / 1000.0
-                    batA = Double(a) / 1000.0
-                }
-            }
-        }
-
-        // 三层都没有任何数据才返回 nil
-        if chip == nil && sysSMC == nil && !hasBattery { return nil }
-        return PowerInfo(chipWatts: chip,
-                         smcSystemWatts: sysSMC,
-                         systemWatts: sysVA,
-                         adapterWatts: adapterW,
-                         adapterVolts: adapterV,
-                         adapterAmps: adapterA,
-                         batteryVolts: batV,
-                         batteryAmps: batA,
-                         charging: charging,
-                         onAC: onAC,
-                         hasBattery: hasBattery)
-    }
-}
-
 /// 面板完整状态：仅当面板可见时才更新并发布（关闭时零 SwiftUI 重绘）
 struct ProcInfo: Identifiable {
-    var id: String { name }
+    let id: pid_t
     let name: String
     let cpu: Double
     let memMB: Double
@@ -230,6 +81,8 @@ struct IfaceRate: Identifiable {
 
 struct PanelState {
     var cpuTotal: Double = 0
+    var coreGroups: [CoreGroup] = []
+    var ports = PortSnapshot()
     var cpuCores: [Double] = []
     var cpuUser: Double = 0
     var cpuSystem: Double = 0
@@ -250,8 +103,6 @@ struct PanelState {
     var fans: [FanInfo] = []
     var netDown: Double = 0
     var netUp: Double = 0
-    var netPeakDown: Double = 0
-    var netPeakUp: Double = 0
     var netSessionDown: UInt64 = 0
     var netSessionUp: UInt64 = 0
     var interfaces: [IfaceRate] = []
@@ -259,43 +110,32 @@ struct PanelState {
     var diskWrite: Double = 0
     var battery: BatteryInfo?
     var power: PowerInfo?
-    var powerHistory: [Double] = []
-    var batteryAmpsHistory: [Double] = []
-    var cpuHistory: [Double] = []
-    var downHistory: [Double] = []
-    var upHistory: [Double] = []
+    var history = History()
     var topCPU: [ProcInfo] = []
     var topMem: [ProcInfo] = []
-    var gpuUsage: Double?
+    var gpuWatts: Double?
+    var gpuClients: [GPUClients.Share] = []
+    var gpu: GPUInfo?
+    var gpuUsage: Double? { gpu?.usage }
+    var videoEngines: [VideoEngine] = []
+    var cpuTemp: Double?
     var gpuTemp: Double?
-}
-
-/// GPU 占用率：IOAccelerator 注册表 PerformanceStatistics["Device Utilization %"]
-/// 读不到返回 nil（对应 UI 自动隐藏 GPU 卡片）
-func gpuUsage() -> Double? {
-    var iter: io_iterator_t = 0
-    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iter) == KERN_SUCCESS else { return nil }
-    defer { IOObjectRelease(iter) }
-    let entry = IOIteratorNext(iter)
-    guard entry != 0 else { return nil }
-    defer { IOObjectRelease(entry) }
-    guard let stats = IORegistryEntryCreateCFProperty(entry, "PerformanceStatistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] else { return nil }
-    if let u = stats["Device Utilization %"] as? Int { return Double(u) }
-    if let u = stats["Device Utilization %"] as? Double { return u }
-    return nil
+    var hotZones: [SensorReading] {
+        ["CPU", "GPU", "Memory", "Battery"].compactMap { label in
+            temps.filter { $0.label == label || (label == "CPU" && $0.label == "CPU Core") }
+                .max { $0.value < $1.value }
+        }
+    }
 }
 
 // MARK: - 监控核心（ObservableObject）
 
 final class SystemMonitor: ObservableObject {
     /// 面板状态 —— 唯一的 @Published 数据源
-    @Published var panel = PanelState()
-
-    /// 风扇滑块草稿值（按风扇 id 共享）。
-    /// 主界面卡片与详情页各有一个 FanControlRow 实例，若各自用 @State draft，
-    /// 由于 onChange 时序与视图创建时机不同，两处滑块位置会不一致。
-    /// 提升到 monitor 后两个实例读写同一份数据，天然同步。
-    @Published var fanDrafts: [String: Double] = [:]
+    @Published var panel = PanelState() {
+        didSet { if activeDetail == nil { dashboardRevision &+= 1 } }
+    }
+    private(set) var dashboardRevision: UInt = 0
 
     /// 风扇写入保护期：root helper 写入 SMC 后读回有 2~3 秒延迟，
     /// 这段时间内 refresh() 读到的是过渡态旧值（forced 仍为 false / target 仍为旧值）。
@@ -305,9 +145,6 @@ final class SystemMonitor: ObservableObject {
         let until: TimeInterval
         let forced: Bool
         let target: Double
-        /// 手动调速必须锁住草稿防止闪回；恢复自动只锁徽章，
-        /// 草稿要实时跟随转速，否则点完「恢复自动」滑块会卡住 3.5 秒。
-        let lockDraft: Bool
     }
     private var fanWriteGuards: [String: FanWriteGuard] = [:]
 
@@ -319,23 +156,14 @@ final class SystemMonitor: ObservableObject {
         return nil
     }
 
-    /// UI 层查询：只有手动调速的保护期禁止 syncDraft 覆盖草稿。
-    /// 恢复自动的保护期仅用于钉住「自动」徽章，草稿须实时跟随转速，避免延迟感。
-    func fanWriteGuarded(_ id: String) -> Bool {
-        guard let g = fanWriteGuard(id) else { return false }
-        return g.lockDraft
-    }
-
-    /// 标记某风扇进入写入保护期；lockDraft 为真时才把草稿钉在目标转速上。
-    private func guardFanWrite(_ id: String, forced: Bool, target: Double, lockDraft: Bool) {
-        if lockDraft { fanDrafts[id] = target }
+    private func guardFanWrite(_ id: String, forced: Bool, target: Double) {
         fanWriteGuards[id] = FanWriteGuard(
             until: Date().timeIntervalSince1970 + 3.5,
-            forced: forced, target: target, lockDraft: lockDraft)
+            forced: forced, target: target)
     }
 
     /// 菜单栏专用数据（非响应式，不触发任何重绘）
-    private(set) var barCPU: Double = 0
+    private(set) var barCPU: Double?
     private(set) var barMemFrac: Double = 0
     private(set) var barTemp: Double?
     private(set) var barFanRPM: Double?
@@ -345,26 +173,41 @@ final class SystemMonitor: ObservableObject {
     private(set) var barDiskWrite: Double?
     private(set) var barBattery: BatteryInfo?
     private(set) var barPowerW: Double?
-    /// 芯片信息（静态，启动时读取一次）
-    private(set) var chip = ChipInfo.read()
-
-    /// 面板是否可见（由 AppDelegate 在 popover show/close 时切换）
+    private lazy var gpuEnergy = GPUEnergy()
+    private var clients = GPUClients()
     var uiActive = false {
         didSet {
-            if uiActive {
-                // 从关闭到打开：清掉速率基线，避免长时间间隔产生畸形速率
-                lastNet = nil
-                lastDisk = nil
+            if !uiActive {
+                clients = GPUClients()
+                if !SettingsStore.shared.barItems.contains("bat"), let source = batterySource {
+                    CFRunLoopSourceInvalidate(source)
+                    batterySource = nil
+                    invalidateBattery()
+                }
             }
         }
     }
+    private var history = History()
 
-    /// SMC 是否可访问（动态读取：延迟打开成功后 UI 空态随之更新）
-    var smcAvailable: Bool { smc.opened }
+    var hasFans: Bool { smc.fanCount() > 0 || !lastGoodFans.isEmpty }
     private let smc = SMC.shared
+    private static let zoneLabels: Set<String> = ["CPU", "CPU Core", "GPU", "Memory", "Battery"]
+    private var zoneKeys: [(key: String, label: String)] = []
+    private var lastZones: [SensorReading] = []
+    private var lastZoneScan = Date.distantPast
     private var tempKeys: [(key: String, label: String)] = []
-    /// 菜单栏温度专用键（关闭面板时只读这一个，省掉其余传感器扫描）
+    /// CPU 温度与温控使用同一主传感器。
     private var primaryTempKey: String?
+    let curve = FanCurve()
+    private var curveActivity: AnyCancellable?
+    var curveSensor: String? {
+        guard let key = primaryTempKey, ["TCMb", "TCXC"].contains(key) else { return nil }
+        return key
+    }
+    var curveAvailable: Bool {
+        fanCapability && helperInstalled && (!helperOutdated || curve.range.slopeTenths == 10) && !panel.fans.isEmpty &&
+            panel.fans.allSatisfy(\.validRange) && controlledFans.isEmpty
+    }
     private var lastCPULoad: [(used: Int, total: Int)] = []
     private var lastCPUSums: (user: Int, system: Int, total: Int) = (0, 0, 0)
     private var lastNet: (rx: UInt64, tx: UInt64, t: Date)?
@@ -380,7 +223,7 @@ final class SystemMonitor: ObservableObject {
     /// SMC 瞬时读取失败时的粘性数据（保留上次好值，防止 UI 闪断）
     private var lastGoodFans: [FanInfo] = []
     private var lastGoodTemps: [SensorReading] = []
-    /// 温度是慢变量：全量 159 键最多每 2 秒扫描一次（详情页打开时 CPU 占用减半）
+    /// 完整温度列表最多每 2 秒扫描一次。
     private var lastFullTempScan: Date = .distantPast
     /// 风扇静态元数据缓存（name/min/max 不会变化，只读一次）
     private var fanStaticCache: [Int: (name: String, min: Double, max: Double)] = [:]
@@ -416,6 +259,10 @@ final class SystemMonitor: ObservableObject {
 
     init() {
         detectTempKeys()
+        // 仅启停时刷新手动控制区，拖动斜率时只更新温控卡片。
+        curveActivity = curve.$active.dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
     }
 
     private func detectTempKeys() {
@@ -437,11 +284,10 @@ final class SystemMonitor: ObservableObject {
             }
         }
         tempKeys = found
+        zoneKeys = found.filter { Self.zoneLabels.contains($0.label) }
         // 菜单栏温度键：TCXC = CPU 封装 PECI 数字温度（实时响应最快最准）
-        // > 核心温度键 > 其他 CPU 键；TC0P 是散热器近端温度有滞后，仅作最后兜底
-        primaryTempKey = found.first(where: { $0.key == "TCXC" })?.key
-            ?? found.first(where: { $0.key == "TC1C" })?.key
-            ?? found.first(where: { $0.key == "TC2C" })?.key
+        // > Apple Silicon 芯片平均温度 > 核心温度键 > 其他 CPU 键；TC0P 是散热器近端温度有滞后，仅作最后兜底
+        primaryTempKey = ["TCXC", "TCMb", "TC1C", "TC2C"].first(where: seen.contains)
             ?? found.first(where: { $0.label == "CPU Core" })?.key
             ?? found.first(where: { $0.label == "CPU" && $0.key != "TC0P" })?.key
             ?? found.first(where: { $0.label == "CPU" })?.key
@@ -451,7 +297,7 @@ final class SystemMonitor: ObservableObject {
     static func guessLabel(_ key: String) -> String {
         let p = key.prefix(2).lowercased()
         if p == "tc" { return "CPU" }
-        if p == "tp" { return "CPU Core" }
+        if p == "tp" || p == "te" { return "CPU Core" }
         if p == "tg" { return "GPU" }
         if p == "ta" { return "Ambient" }
         if p == "tm" { return "Memory" }
@@ -464,55 +310,49 @@ final class SystemMonitor: ObservableObject {
     }
 
     // MARK: 定时刷新入口
-    // 性能策略：
-    //   面板关闭（常态）→ 只采集菜单栏配置项需要的最小数据集，零 SwiftUI 重绘
-    //   面板打开 → 按控制台开关采集用户启用的模块，每 tick 只发布一次
-
+    // 后台保留启用模块的低成本趋势，面板打开时再刷新详情与 SwiftUI。
     func refresh() {
         let settings = SettingsStore.shared
         let bar = settings.barItems
+        if !settings.isEnabled(.fans) { curve.stop() }
 
-        // 休眠唤醒自愈：风扇被采集但读不到（连接失效）→ 重连 SMC
-        if smc.opened, smc.fanCount() == 0, bar.contains("fan") || (uiActive && settings.isEnabled(.fans)) {
-            smc.reconnectIfNeeded()
-        }
+        if !smc.opened { smc.ensureOpen() }
+        if smc.opened && tempKeys.isEmpty && uiActive { detectTempKeys() }
 
-        // GPU 占用（总览 GPU 格用；读不到自动隐藏，不增加菜单栏常驻开销）
-        let gpuU = uiActive && settings.isEnabled(.overview) ? gpuUsage() : nil
-
+        let gpu = settings.isEnabled(.overview) ? GPUInfo.read() : nil
+        let gpuWatts = gpu == nil ? nil : gpuEnergy?.read()
+        let hadCPU = !lastCPULoad.isEmpty
+        let hadNetwork = lastNet != nil
+        let hadDisk = lastDisk != nil
         let cpu = refreshCPU()
+        let groups = CoreGroup.groups(cpu.cores)
         let mem = refreshMemory()
-        barCPU = cpu.total
+        barCPU = hadCPU ? cpu.total : nil
         barMemFrac = mem.total > 0 ? Double(mem.used) / Double(mem.total) : 0
 
-        // 温度：面板打开（温度模块/详情页）→ 全量扫描；关闭时只读主温度键（性能：1 次 SMC 读取替代 ~20 次）
-        let wantTempsFull = uiActive && (settings.isEnabled(.thermals) || activeDetail == "temps")
-        let temps = wantTempsFull ? refreshTemps() : []
-        // 性能：主温度只读一次，菜单栏与温度告警共用（原来重复读两次）
-        let primaryTemp: Double? = (bar.contains("temp") || settings.tempAlertEnabled)
-            ? (primaryTempKey.flatMap { smc.temperature($0) }
-                ?? temps.first(where: { $0.label == "CPU" })?.value
-                ?? temps.first(where: { $0.label == "CPU Core" })?.value)
-            : nil
+        let dashboard = uiActive && activeDetail == nil
+        let showZones = dashboard && settings.isEnabled(.thermals)
+        let fullScan = uiActive && (activeDetail == "temps" || settings.tempAlertEnabled)
+        if fullScan || showZones { requestTemperatures(full: fullScan) }
+        let wantsTemperature = fullScan || activeDetail == "fans" || settings.isEnabled(.thermals) ||
+            settings.isEnabled(.overview) || bar.contains("temp") || settings.tempAlertEnabled
+        let primaryTemp = wantsTemperature ? primaryTempKey.flatMap(smc.temperature) : nil
         barTemp = bar.contains("temp") ? primaryTemp : nil
-
-        // 温度告警（面板关闭也持续监控主 CPU 温度；面板打开时覆盖全部传感器）
         if settings.tempAlertEnabled {
             checkTempAlert(primaryTemp, key: primaryTempKey ?? "CPU", sensor: "CPU")
-            if uiActive {
-                for t in temps where t.key != primaryTempKey {
-                    checkTempAlert(t.value, key: t.key, sensor: t.label)
-                }
-            }
         }
 
         var p = panel
         if uiActive {
             p.cpuTotal = cpu.total
             p.cpuCores = cpu.cores
+            p.coreGroups = groups
+            if settings.isEnabled(.ports) && (dashboard || activeDetail == "ports") {
+                p.ports = PortSnapshot.read()
+            }
             p.cpuUser = cpu.user
             p.cpuSystem = cpu.system
-            p.loadavg = Self.loadAverage()
+            if activeDetail == "cpu" { p.loadavg = Self.loadAverage() }
             p.memUsed = mem.used
             p.memTotal = mem.total
             p.memApp = lastMemComp.app
@@ -522,25 +362,31 @@ final class SystemMonitor: ObservableObject {
             p.memFree = lastMemComp.free
             p.pageinRate = lastPageinRate
             p.pageoutRate = lastPageoutRate
-            let swap = Self.swapUsage()
+            let swap = activeDetail == "memory" ? Self.swapUsage() : nil
             p.swapTotal = swap?.total ?? 0
             p.swapUsed = swap?.used ?? 0
             p.memPressureLevel = Self.memoryPressureLevel(usedFrac: mem.total > 0 ? Double(mem.used) / Double(mem.total) : 0)
-            p.temps = temps
-            p.gpuUsage = gpuU
-            p.gpuTemp = temps.first(where: { $0.label == "GPU" })?.value
-            if settings.isEnabled(.overview) {
-                p.cpuHistory.append(cpu.total)
-                if p.cpuHistory.count > 120 { p.cpuHistory.removeFirst(p.cpuHistory.count - 120) }
-            } else { p.cpuHistory = [] }
+            if activeDetail == "temps" && !lastGoodTemps.isEmpty { p.temps = lastGoodTemps }
+            else if dashboard { p.temps = showZones ? lastZones : [] }
+            p.cpuTemp = primaryTemp
+            p.gpu = gpu
+            p.gpuWatts = gpuWatts
+            p.gpuClients = activeDetail == "gpu" ? clients.read() : []
+            p.videoEngines = activeDetail == "gpu" ? VideoEngine.read() : []
+            if dashboard || activeDetail == "gpu", settings.isEnabled(.overview),
+               let key = tempKeys.first(where: { $0.label == "GPU" })?.key {
+                p.gpuTemp = smc.temperature(key)
+            }
         }
 
         // 风扇：菜单栏需要 或 面板模块开启
-        if bar.contains("fan") || (uiActive && (settings.isEnabled(.fans) || activeDetail == "fans")) {
+        var fanSpeeds: [Double] = []
+        if (bar.contains("fan") || settings.isEnabled(.fans)), hasFans {
             // 性能：面板关闭时只读 RPM（barOnly 跳过 F?Tg / 手动掩码——菜单栏用不到，
             // Intel 取样显示这两个调用占刷新耗时的约 3/4）
-            let fans = refreshFans(barOnly: !uiActive)
-            barFanRPM = fans.first?.rpm
+            let fans = refreshFans(barOnly: !uiActive || activeDetail != "fans")
+            fanSpeeds = fans.map(\.rpm)
+            barFanRPM = fanSpeeds.first
             if uiActive { p.fans = fans }
         } else {
             barFanRPM = nil
@@ -548,27 +394,21 @@ final class SystemMonitor: ObservableObject {
         }
 
         // 网络
-        if bar.contains("net") || (uiActive && (settings.isEnabled(.network) || activeDetail == "network")) {
+        if bar.contains("net") || settings.isEnabled(.network) {
             let net = refreshNet()
             barNetDown = net.down
             barNetUp = net.up
             if uiActive {
                 p.netDown = net.down
                 p.netUp = net.up
-                p.netPeakDown = Swift.max(p.netPeakDown, net.down)
-                p.netPeakUp = Swift.max(p.netPeakUp, net.up)
                 p.netSessionDown = net.sessionDown
                 p.netSessionUp = net.sessionUp
                 p.interfaces = net.ifaces
-                p.downHistory.append(net.down)
-                p.upHistory.append(net.up)
-                if p.downHistory.count > 120 { p.downHistory.removeFirst(p.downHistory.count - 120) }
-                if p.upHistory.count > 120 { p.upHistory.removeFirst(p.upHistory.count - 120) }
             }
         } else {
             barNetDown = nil
             barNetUp = nil
-            if uiActive { p.netDown = 0; p.netUp = 0; p.downHistory = []; p.upHistory = []; p.interfaces = [] }
+            if uiActive { p.netDown = 0; p.netUp = 0; p.interfaces = [] }
             lastNet = nil
             lastNetIf = [:]
         }
@@ -581,7 +421,7 @@ final class SystemMonitor: ObservableObject {
         }
 
         // 磁盘
-        if bar.contains("disk") || (uiActive && (settings.isEnabled(.disk) || activeDetail == "disk")) {
+        if bar.contains("disk") || settings.isEnabled(.disk) {
             let disk = refreshDisk()
             barDiskRead = disk.read
             barDiskWrite = disk.write
@@ -593,36 +433,93 @@ final class SystemMonitor: ObservableObject {
             lastDisk = nil
         }
 
-        // 电源 + 功耗
-        if bar.contains("bat") || bar.contains("pwr") || (uiActive && (settings.isEnabled(.power) || activeDetail == "power")) {
-            barBattery = refreshBattery()
-            let pw = PowerInfo.read()   // 只读一次，菜单栏与面板共用
-            barPowerW = pw.flatMap { $0.smcSystemWatts ?? $0.systemWatts ?? $0.adapterWatts }
-            if uiActive {
-                p.battery = barBattery
-                p.power = pw
-                if let pw = pw, let w = pw.smcSystemWatts ?? pw.systemWatts ?? pw.adapterWatts {
-                    p.powerHistory.append(w)
-                    if p.powerHistory.count > 120 { p.powerHistory.removeFirst(p.powerHistory.count - 120) }
-                }
-                if let pw = pw, let a = pw.batteryAmps {
-                    p.batteryAmpsHistory.append(a)
-                    if p.batteryAmpsHistory.count > 120 { p.batteryAmpsHistory.removeFirst(p.batteryAmpsHistory.count - 120) }
-                }
-            }
+        let wantsPower = settings.isEnabled(.overview) || settings.isEnabled(.power)
+        let panelPower = (dashboard || (uiActive && activeDetail == "power")) && wantsPower
+        barBattery = panelPower || bar.contains("bat") ? batterySnapshot() : nil
+        let power = panelPower ? PowerInfo.read() : nil
+        var chip = power?.chip
+        if panelPower {
+            barPowerW = power?.systemWatts
+            p.battery = barBattery
+            p.power = power
         } else {
-            barBattery = nil
-            barPowerW = nil
-            if uiActive { p.battery = nil; p.power = nil }
+            barPowerW = wantsPower || bar.contains("pwr")
+                ? (PowerInfo.validWatts(smc.fixed("PSTR")) ?? PowerInfo.read()?.systemWatts) : nil
+            if wantsPower { chip = PowerInfo.readChip() }
+            if dashboard { p.battery = nil; p.power = nil }
         }
 
-        if uiActive { panel = p }   // 每个 tick 只发布一次
+        var values: [Metric: Double] = [.memory: barMemFrac * 100]
+        if hadCPU {
+            values[.cpu] = cpu.total
+            for group in groups where group.id != "CPU" { values[.cluster(group.id)] = group.average }
+        }
+        values[.gpuPower] = gpuWatts
+        values[.gpuUsed] = gpu?.inUse.map(Double.init)
+        values[.gpuAllocated] = gpu?.allocated.map(Double.init)
+        values[.gpu] = gpu?.usage
+        values[.renderer] = gpu?.renderer
+        values[.tiler] = gpu?.tiler
+        values[.temperature] = primaryTemp
+        for (index, rpm) in fanSpeeds.enumerated() { values[.fan(index)] = rpm }
+        if hadNetwork { values[.down] = barNetDown; values[.up] = barNetUp }
+        if hadDisk { values[.read] = barDiskRead; values[.write] = barDiskWrite }
+        values[.system] = barPowerW
+        values[.chip] = chip?.watts
+        history.record(.init(time: Date().timeIntervalSinceReferenceDate, interval: settings.samplingInterval(panelVisible: uiActive), values: values))
+        if uiActive {
+            dashboardNeedsRefresh = !dashboard
+            p.history = history
+            panel = p
+        }
     }
 
-    /// CPU/内存详情页打开时置 true（控制 top 进程采样开关）
-    var processDetailActive = false
+    // 导航复用已有快照，不打断定时采样的时间间隔，也不在每次返回时重扫所有外设。
+    func navigate(to page: String?) {
+        activeDetail = page
+        switch page {
+        case "fans":
+            // 允许控制前必须读取真实的手动状态，不能沿用总览的简化读数。
+            panel.fans = refreshFans()
+        case "temps":
+            if !lastGoodTemps.isEmpty { panel.temps = lastGoodTemps }
+            requestTemperatures(full: true)
+        case "cpu", "memory":
+            var snapshot = panel
+            if page == "cpu" { snapshot.loadavg = Self.loadAverage() }
+            else {
+                let swap = Self.swapUsage()
+                snapshot.swapTotal = swap?.total ?? 0
+                snapshot.swapUsed = swap?.used ?? 0
+            }
+            let tops = topProcesses()
+            snapshot.topCPU = tops.cpu
+            snapshot.topMem = tops.mem
+            panel = snapshot
+        case "gpu":
+            var snapshot = panel
+            snapshot.gpuClients = clients.read()
+            snapshot.videoEngines = VideoEngine.read()
+            panel = snapshot
+        case nil:
+            if uiActive && SettingsStore.shared.isEnabled(.thermals) { requestTemperatures(full: false) }
+            if dashboardNeedsRefresh {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { [weak self] in
+                    guard let self = self, self.uiActive, self.activeDetail == nil, self.dashboardNeedsRefresh else { return }
+                    self.refresh()
+                }
+            }
+        default: break
+        }
+    }
+
+    private var dashboardNeedsRefresh = false
+    /// 仅 CPU 和内存详情采集进程排行。
+    var processDetailActive: Bool { activeDetail == "cpu" || activeDetail == "memory" }
     /// 当前打开的详情页（控制对应模块按需采集）
-    var activeDetail: String?
+    private(set) var activeDetail: String? {
+        didSet { if activeDetail != "gpu" { clients = GPUClients() } }
+    }
 
     // MARK: 温度告警（带回滞：超阈值报一次，回落 3°C 重新武装）
 
@@ -663,12 +560,12 @@ final class SystemMonitor: ObservableObject {
         let count = proc_listallpids(nil, 0)
         guard count > 0 else { return ([], []) }
         var pids = [pid_t](repeating: 0, count: Int(count) + 1)
-        let n = proc_listallpids(&pids, Int32(pids.count))
+        let n = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
         guard n > 0 else { return ([], []) }
 
         let now = Date()
         var samples: [pid_t: (name: String, cpuNS: UInt64, memMB: Double)] = [:]
-        for i in 0..<Int(n) {
+        for i in 0..<min(Int(n), pids.count) {
             let pid = pids[i]
             if pid <= 0 { continue }
             var ti = ProcTaskInfo()
@@ -693,11 +590,11 @@ final class SystemMonitor: ObservableObject {
                 cpuPct = Double(dNS) / (now.timeIntervalSince(last.t) * 1e7) // 100% = 1e9 ns/s
             }
             if cpuPct > 0.1 || s.memMB > 30 {
-                withCPU.append(ProcInfo(name: s.name, cpu: cpuPct, memMB: s.memMB))
+                withCPU.append(ProcInfo(id: pid, name: s.name, cpu: cpuPct, memMB: s.memMB))
             }
         }
         lastProcSamples = samples.mapValues { (cpuNS: $0.cpuNS, memMB: $0.memMB, t: now) }
-        return (Array(withCPU.sorted { $0.cpu > $1.cpu }.prefix(6)),
+        return (Array(withCPU.filter { $0.cpu > 0.1 }.sorted { $0.cpu > $1.cpu }.prefix(6)),
                 Array(withCPU.sorted { $0.memMB > $1.memMB }.prefix(6)))
     }
 
@@ -798,21 +695,12 @@ final class SystemMonitor: ObservableObject {
         return (used, ProcessInfo.processInfo.physicalMemory)
     }
 
-    /// 交换区用量（sysctl vm.swapusage："total = 1024.00M used = 0.00M free = 1024.00M"）
+    // sysctlbyname 返回 xsw_usage 二进制结构，只有命令行工具会格式化为文本。
     static func swapUsage() -> (total: UInt64, used: UInt64)? {
-        var size = 0
-        guard sysctlbyname("vm.swapusage", nil, &size, nil, 0) == 0, size > 0 else { return nil }
-        var buf = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("vm.swapusage", &buf, &size, nil, 0) == 0 else { return nil }
-        let s = String(cString: buf)
-        func parse(_ label: String) -> UInt64? {
-            guard let r = s.range(of: label + " = ([\\d.]+)M", options: .regularExpression) else { return nil }
-            let numStr = s[r].replacingOccurrences(of: label + " = ", with: "").replacingOccurrences(of: "M", with: "")
-            guard let mb = Double(numStr) else { return nil }
-            return UInt64(mb * 1_048_576)
-        }
-        guard let total = parse("total"), let used = parse("used") else { return nil }
-        return (total, used)
+        var swap = xsw_usage()
+        var size = MemoryLayout.size(ofValue: swap)
+        guard sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0 else { return nil }
+        return (swap.xsu_total, swap.xsu_used)
     }
 
     /// 内存压力等级（1 正常 2 警告 3 严重；读不到时按占用比例推算）
@@ -821,7 +709,7 @@ final class SystemMonitor: ObservableObject {
         if sysctlbyname("kern.memorystatus_vm_pressure_level", nil, &size, nil, 0) == 0, size == MemoryLayout<Int32>.size {
             var level: Int32 = 0
             sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0)
-            if level >= 1 && level <= 4 { return Int(level) }
+            if level >= 1 && level <= 4 { return min(Int(level), 3) }
         }
         if usedFrac < 0.7 { return 1 }
         if usedFrac < 0.85 { return 2 }
@@ -830,25 +718,57 @@ final class SystemMonitor: ObservableObject {
 
     // MARK: 温度
 
-    private func refreshTemps() -> [SensorReading] {
-        if !smc.opened { smc.ensureOpen() }
-        guard smc.opened else { return lastGoodTemps }
-        // 159 个 SMC 温度键逐秒读取代价较高；温度本身变化很慢，2 秒一次足够。
-        // 失败期（lastGoodTemps 为空）不节流，保证首次加载与故障恢复能立即重试。
-        if !lastGoodTemps.isEmpty,
-           Date().timeIntervalSince(lastFullTempScan) < 2 {
-            return lastGoodTemps
+    // 串行队列独占第二条只读连接。主线程只收结果，快速切页时最多排队一次全量扫描。
+    private let temperatureQueue = DispatchQueue(label: "MacMeter.temperatures", qos: .utility)
+    private lazy var temperatureReader = SMC()
+    private var scanningZones = false
+    private var scanningAll = false
+
+    private func requestTemperatures(full: Bool) {
+        let keys = full ? tempKeys : zoneKeys
+        guard !keys.isEmpty, !scanningAll else { return }
+        let last = full ? lastFullTempScan : lastZoneScan
+        guard Date().timeIntervalSince(last) >= 2 else { return }
+        if full { scanningAll = true }
+        else {
+            guard !scanningZones else { return }
+            scanningZones = true
         }
-        lastFullTempScan = Date()
-        let found = tempKeys.compactMap { c in
-            smc.temperature(c.key).map { SensorReading(key: c.key, label: c.label, value: $0) }
+        temperatureQueue.async { [weak self] in
+            guard let self = self else { return }
+            let reader = self.temperatureReader
+            reader.ensureOpen()
+            let readings = keys.compactMap { c in
+                reader.temperature(c.key).map { SensorReading(key: c.key, label: c.label, value: $0) }
+            }
+            if readings.isEmpty { reader.reconnectIfNeeded() }
+            DispatchQueue.main.async {
+                if full { self.scanningAll = false } else { self.scanningZones = false }
+                guard !readings.isEmpty else { return }
+                if full {
+                    guard readings.count >= keys.count / 2 || self.lastGoodTemps.isEmpty else { return }
+                    self.lastGoodTemps = readings
+                    self.lastFullTempScan = Date()
+                    if self.uiActive && SettingsStore.shared.tempAlertEnabled {
+                        for t in readings where t.key != self.primaryTempKey {
+                            self.checkTempAlert(t.value, key: t.key, sensor: t.label)
+                        }
+                    }
+                }
+                let zones = full ? readings.filter { Self.zoneLabels.contains($0.label) } : readings
+                if !zones.isEmpty {
+                    self.lastZones = zones
+                    self.lastZoneScan = Date()
+                }
+                guard self.uiActive else { return }
+                if self.activeDetail == "temps", full {
+                    if self.panel.temps != readings { self.panel.temps = readings }
+                } else if self.activeDetail == nil, SettingsStore.shared.isEnabled(.thermals),
+                          self.panel.temps != self.lastZones {
+                    self.panel.temps = self.lastZones
+                }
+            }
         }
-        // SMC 偶发读取失败（与其他 SMC 客户端并发冲突时）：保留上次好数据，UI 不闪断
-        if found.count < tempKeys.count / 2 && !lastGoodTemps.isEmpty {
-            return lastGoodTemps
-        }
-        if !found.isEmpty { lastGoodTemps = found }
-        return found
     }
 
     // MARK: 风扇
@@ -928,12 +848,18 @@ final class SystemMonitor: ObservableObject {
         return result
     }
 
-    // MARK: 风扇控制辅助工具（root setuid，root 可写 SMC——2026+ 锁定机型也适用）
+    // MARK: 风扇控制辅助工具，实际可写性由固件决定
 
     static let helperPath = "/usr/local/bin/macmeter-fanctl"
 
     var helperInstalled: Bool {
         FileManager.default.isExecutableFile(atPath: Self.helperPath)
+    }
+
+    // 旧版工具可能仍能调速，因此不能仅用 fanCapability 判断是否提供更新。
+    var fanHelperAction: String {
+        if !helperInstalled { return L("Install helper") }
+        return helperOutdated ? L("Update helper") : L("Reinstall helper")
     }
 
     @discardableResult
@@ -954,50 +880,37 @@ final class SystemMonitor: ObservableObject {
         } catch { return nil }
     }
 
-    /// 风扇调速能力：辅助工具可用 或 直接写可用（老款 Mac）
+    /// 调速需要带有温控会话支持的辅助工具。
     private var _canControlFans: Bool?
     /// 发布给 UI 的能力标志（安装辅助工具后更新）
     @Published var fanCapability: Bool = false
-    /// Apple Silicon 上旧版辅助工具（只认 FS!/fpe2）必须升级，否则滑块可见但写入永远失败
+    /// 旧版辅助工具不支持独立斜率。
     @Published var helperOutdated = false
 
     var canControlFans: Bool {
+        guard hasFans else { return false }
         if let c = _canControlFans { return c }
         let isAS = isAppleSilicon
         if helperInstalled, let status = Self.runHelper(["status"]) {
-            // status 首行 arch=apple_silicon 是新 helper（v2.1.5+）的标志
-            let hasArchTag = status.contains("arch=")
-            if isAS && !hasArchTag {
-                helperOutdated = true
-                NSLog("[MacMeter] 检测到旧版辅助工具（Intel 专用），需升级")
+            let flags = status.split(whereSeparator: { $0.isWhitespace })
+            helperOutdated = !flags.contains("curve=2")
+            guard !helperOutdated || flags.contains("curve=1") else {
                 _canControlFans = false
                 return false
             }
-            helperOutdated = false
             NSLog("[MacMeter] 风扇控制: 辅助工具可用\(isAS ? " (Apple Silicon)" : "")")
             _canControlFans = true
             return true
         }
-        // Apple Silicon 用户态无法直接写 SMC —— 必须走 root 辅助工具
-        if isAS {
-            _canControlFans = false
-            NSLog("[MacMeter] Apple Silicon 风扇写入需 root 辅助工具")
-            return false
-        }
-        // Intel 直接写探测（老款 Mac / root 环境）
-        guard smc.opened, smc.fanCount() > 0 else { return false }
-        let mask = smc.fanManualMask() ?? 0
-        let ok = smc.write(key: "FS! ", type: "ui16",
-                           bytes: [UInt8(mask >> 8), UInt8(mask & 0xff)])
-        _canControlFans = ok
-        NSLog("[MacMeter] 风扇控制: \(ok ? "直接写入可用" : "被锁定（需安装辅助工具）")")
-        return ok
+        // 能力探测只读取状态，避免在启动时写入 FS!。
+        _canControlFans = false
+        return false
     }
 
     var isAppleSilicon: Bool {
-        var size = 0
-        sysctlbyname("hw.optional.arm64", nil, &size, nil, 0)
-        return size > 0
+        var flag: Int32 = 0
+        var size = MemoryLayout.size(ofValue: flag)
+        return sysctlbyname("hw.optional.arm64", &flag, &size, nil, 0) == 0 && flag == 1
     }
 
     func recheckFanCapability() {
@@ -1017,7 +930,7 @@ final class SystemMonitor: ObservableObject {
     var autoPurgeAfterInstall = false
 
     func installOrUpdateHelper() {
-        guard !helperInstalling else { return }
+        guard !helperInstalling, !curve.active else { return }
         guard let src = Bundle.main.path(forResource: "macmeter-fanctl", ofType: nil) else {
             helperInstallResult = "应用包内未找到辅助工具，请重新安装 MacMeter"
             return
@@ -1028,7 +941,7 @@ final class SystemMonitor: ObservableObject {
             let script = "mkdir -p /usr/local/bin && cp '\(src)' /usr/local/bin/macmeter-fanctl && chown root:wheel /usr/local/bin/macmeter-fanctl && chmod 4755 /usr/local/bin/macmeter-fanctl"
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", "do shell script \"\(script)\" with prompt \"MacMeter 需要安装风扇控制辅助工具（请输入开机密码）\" with administrator privileges"]
+            p.arguments = ["-e", "do shell script \"\(script)\" with prompt \"MacMeter 需要安装辅助工具（请输入开机密码）\" with administrator privileges"]
             // 干净环境：防止继承沙箱代理变量导致子进程 exec 被拦截
             p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/Users/" + NSUserName(), "USER": NSUserName()]
             var ok = false
@@ -1040,7 +953,7 @@ final class SystemMonitor: ObservableObject {
             DispatchQueue.main.async {
                 self.helperInstalling = false
                 self.recheckFanCapability()
-                self.helperInstallResult = ok ? "风扇调速已就绪，可以拖动滑块调整转速" : "安装已取消或失败 — 可点下方「复制安装命令」在终端手动完成"
+                self.helperInstallResult = ok ? L("Helper installed") : L("Install cancelled or failed")
                 if ok && self.autoPurgeAfterInstall {
                     self.autoPurgeAfterInstall = false
                     self.purgeMemory()
@@ -1060,7 +973,7 @@ final class SystemMonitor: ObservableObject {
     func purgeMemory() {
         guard !purging else { return }
         guard helperInstalled else {
-            purgeResult = L("Install the fan control helper first (Settings → Fans → Enable fan control)")
+            purgeResult = L("Install the helper first")
             return
         }
         purging = true
@@ -1070,28 +983,29 @@ final class SystemMonitor: ObservableObject {
             DispatchQueue.main.async {
                 self.purging = false
                 self.purgeResult = ok ? L("Purge completed — file caches released")
-                    : L("Helper may be outdated — reinstall it via the Fans card, then retry")
+                    : L("Purge failed")
             }
         }
+    }
+
+    func externallyControlled(_ index: Int) -> Bool {
+        panel.fans.indices.contains(index) && panel.fans[index].forced && !controlledFans.contains(index)
     }
 
     /// 设置风扇目标转速（须在 min~max 区间内）
     @discardableResult
     func setFanTarget(index: Int, rpm: Double) -> Bool {
-        guard index >= 0, index < panel.fans.count else { return false }
+        guard !curve.active, fanCapability, helperInstalled, panel.fans.indices.contains(index),
+              !externallyControlled(index) else { return false }
         let info = panel.fans[index]
-        guard rpm >= info.min, rpm <= info.max else { return false }
-        let ok: Bool
-        if helperInstalled {
-            ok = Self.runHelper(["set", "\(index)", "\(Int(rpm.rounded()))"]) != nil
-        } else {
-            guard smc.setFanManual(index, manual: true) else { return false }
-            ok = smc.writeFanTarget(index, rpm: rpm)
-        }
+        guard info.validRange, rpm >= info.min, rpm <= info.max, rpm.isFinite, rpm <= 16000,
+              controlledFans.contains(index) || smc.fanIsManual(index) == false else { return false }
+        let ok = Self.runHelper(["set", "\(index)", "\(Int(rpm.rounded()))"]) != nil
         if ok {
             // 写入成功后 SMC 读回仍滞后，先钉住期望状态；
             // 紧随的 refresh() 会读到过渡态旧值，由保护期挡在 UI 之外。
-            guardFanWrite(info.name, forced: true, target: rpm, lockDraft: true)
+            controlledFans.insert(index)
+            guardFanWrite(info.name, forced: true, target: rpm)
         }
         refresh()
         return ok
@@ -1100,38 +1014,30 @@ final class SystemMonitor: ObservableObject {
     /// 恢复风扇自动模式
     @discardableResult
     func restoreFanAuto(index: Int) -> Bool {
-        guard index >= 0, index < panel.fans.count else { return false }
+        guard !curve.active, fanCapability, helperInstalled, panel.fans.indices.contains(index),
+              !externallyControlled(index) else { return false }
         let info = panel.fans[index]
-        let ok: Bool
-        if helperInstalled {
-            ok = Self.runHelper(["auto", "\(index)"]) != nil
-        } else {
-            ok = smc.setFanManual(index, manual: false)
-        }
+        let ok = Self.runHelper(["auto", "\(index)"]) != nil
         if ok {
             // 恢复自动只钉住「自动」徽章（防止过渡帧闪回手动），
-            // 但不锁草稿：syncDraft 须实时跟随实际转速，否则滑块卡住 3.5 秒。
-            guardFanWrite(info.name, forced: false, target: info.rpm, lockDraft: false)
+            controlledFans.remove(index)
+            guardFanWrite(info.name, forced: false, target: info.rpm)
         }
         refresh()
         return ok
     }
 
-    /// 退出时恢复全部风扇自动（含辅助工具路径）
+    private var controlledFans = Set<Int>()
+
+    /// 仅恢复本次运行中由 MacMeter 手动设置的风扇。
     func restoreAllFansOnExit() {
-        if helperInstalled {
-            for i in 0..<max(smc.fanCount(), 0) { _ = Self.runHelper(["auto", "\(i)"]) }
-        } else if canControlFans {
-            smc.restoreAllFansAuto()
+        curve.stop()
+        for index in controlledFans {
+            if helperInstalled { _ = Self.runHelper(["auto", "\(index)"]) }
         }
     }
 
-    // MARK: 网络（sysctl NET_RT_IFLIST2，手动按字节偏移解析）
-    //
-    // ⚠️ Swift 导入的 if_msghdr2 布局与内核实际布局不一致，必须手动偏移解析。
-    // 内核实测偏移（macOS 12 x86_64）：msgLen@0(u16LE) type@3(u8, 0x12=RTM_IFINFO2)
-    //   if_data64 基址@32：ifi_type@32  mtu@40  ibytes@96  obytes@104
-    // 偏移已与 netstat -ibn 数值对照验证一致。
+    // MARK: 网络（sysctl NET_RT_IFLIST2）
 
     private func netBytes() -> (rx: UInt64, tx: UInt64, perIf: [UInt16: (rx: UInt64, tx: UInt64)])? {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
@@ -1140,31 +1046,25 @@ final class SystemMonitor: ObservableObject {
         var buf = [UInt8](repeating: 0, count: len)
         guard sysctl(&mib, 6, &buf, &len, nil, 0) == 0 else { return nil }
 
-        func le64(_ base: Int) -> UInt64 {
-            var v: UInt64 = 0
-            for i in 0..<8 { v |= UInt64(buf[base + i]) << (8 * i) }
-            return v
-        }
-
         var rx: UInt64 = 0
         var tx: UInt64 = 0
         var perIf: [UInt16: (rx: UInt64, tx: UInt64)] = [:]
         var pos = 0
-        while pos + 112 <= len {
-            let msgLen = Int(buf[pos]) | Int(buf[pos + 1]) << 8
-            guard msgLen > 0 else { break }
-            if buf[pos + 3] == 0x12 { // RTM_IFINFO2
-                let ifiType = buf[pos + 32]
-                if ifiType != 0x18 { // 排除回环
-                    let idx = UInt16(buf[pos + 4]) | UInt16(buf[pos + 5]) << 8
-                    let irx = le64(pos + 96)
-                    let itx = le64(pos + 104)
-                    rx += irx
-                    tx += itx
-                    perIf[idx, default: (0, 0)] = ((perIf[idx]?.rx ?? 0) + irx, (perIf[idx]?.tx ?? 0) + itx)
-                }
+        while pos + 4 <= len {
+            let length = Int(buf[pos]) | Int(buf[pos + 1]) << 8
+            guard length >= 4, pos + length <= len else { break }
+            defer { pos += length }
+            guard buf[pos + 3] == RTM_IFINFO2, length >= MemoryLayout<if_msghdr2>.size else { continue }
+            // 消息可能未对齐。复制到 SDK 结构，避免将 ifm_addrs 误读为 ifm_index。
+            var header = if_msghdr2()
+            withUnsafeMutableBytes(of: &header) { bytes in
+                bytes.copyBytes(from: buf[pos..<(pos + bytes.count)])
             }
-            pos += msgLen
+            guard header.ifm_flags & IFF_LOOPBACK == 0 else { continue }
+            let data = header.ifm_data
+            rx += data.ifi_ibytes
+            tx += data.ifi_obytes
+            perIf[header.ifm_index] = (data.ifi_ibytes, data.ifi_obytes)
         }
         return (rx, tx, perIf)
     }
@@ -1202,7 +1102,9 @@ final class SystemMonitor: ObservableObject {
                 idown = Double(drx) / now.timeIntervalSince(lastIf.t)
                 iup = Double(dtx) / now.timeIntervalSince(lastIf.t)
             }
-            ifaces.append(IfaceRate(name: Self.ifaceName(idx), down: idown, up: iup))
+            if uiActive && (idown > 0 || iup > 0) {
+                ifaces.append(IfaceRate(name: Self.ifaceName(idx), down: idown, up: iup))
+            }
         }
         lastNetIf = cur.perIf.mapValues { (rx: $0.rx, tx: $0.tx, t: now) }
         lastNet = (cur.rx, cur.tx, now)
@@ -1256,6 +1158,35 @@ final class SystemMonitor: ObservableObject {
 
     // MARK: 电源
 
+    // 电源通知只使缓存过期，不额外唤醒整个采样链。温度、健康度等缺少通知的字段定期兜底。
+    private var batterySource: CFRunLoopSource?
+    private var cachedBattery: BatteryInfo?
+    private var batteryReadAt = Date.distantPast
+
+    func invalidateBattery() { batteryReadAt = .distantPast }
+
+    private func batterySnapshot() -> BatteryInfo? {
+        if batterySource == nil {
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            if let source = IOPSNotificationCreateRunLoopSource({ context in
+                guard let context = context else { return }
+                Unmanaged<SystemMonitor>.fromOpaque(context).takeUnretainedValue().invalidateBattery()
+            }, context)?.takeRetainedValue() {
+                CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+                batterySource = source
+            }
+        }
+        if batterySource == nil || Date().timeIntervalSince(batteryReadAt) >= 60 {
+            cachedBattery = refreshBattery()
+            batteryReadAt = Date()
+        }
+        return cachedBattery
+    }
+
+    deinit {
+        if let source = batterySource { CFRunLoopSourceInvalidate(source) }
+    }
+
     private func refreshBattery() -> BatteryInfo? {
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
@@ -1292,9 +1223,12 @@ final class SystemMonitor: ObservableObject {
                         guard let cf = IORegistryEntryCreateCFProperty(bent, k as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else { return nil }
                         return cf as? Int
                     }
-                    let rawMax = propI("AppleRawMaxCapacity") ?? propI("MaxCapacity")
-                    let design = propI("DesignCapacity")
-                    if let r = rawMax, let d = design, d > 0 {
+                    let data = IORegistryEntryCreateCFProperty(bent, "BatteryData" as CFString, nil, 0)?
+                        .takeRetainedValue() as? [String: Any]
+                    func batteryValue(_ key: String) -> Int? { propI(key) ?? (data?[key] as? Int) }
+                    let rawMax = batteryValue("AppleRawMaxCapacity") ?? batteryValue("NominalChargeCapacity")
+                    let design = batteryValue("DesignCapacity")
+                    if let r = rawMax, r > 0, let d = design, d > 0 {
                         maxMah = r
                         designMah = d
                         health = Double(r) / Double(d) * 100

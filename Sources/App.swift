@@ -4,50 +4,134 @@ import Combine
 
 func L(_ s: String) -> String { NSLocalizedString(s, comment: "") }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+private final class MeterPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { orderOut(sender) }
+    var didHide: (() -> Void)?
+    var canDismiss: () -> Bool = { true }
+    private var outsideClickMonitor: Any?
+    private var localClickMonitor: Any?
+
+    func watchOutsideClicks(excluding statusWindow: NSWindow?) {
+        stopWatchingClicks()
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        // 另一个应用或桌面收到点击时，面板不一定收到失焦通知。
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+            self?.dismissIfPossible()
+        }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self, weak statusWindow] event in
+            guard let self = self, let target = event.window,
+                  target !== self, target !== statusWindow, target.parent !== self,
+                  target.level.rawValue < NSWindow.Level.popUpMenu.rawValue else { return event }
+            self.dismissIfPossible()
+            return event
+        }
+    }
+
+    func dismissIfPossible() {
+        guard isVisible, attachedSheet == nil, NSApp.modalWindow == nil, canDismiss() else { return }
+        orderOut(nil)
+    }
+
+    private func stopWatchingClicks() {
+        if let monitor = outsideClickMonitor { NSEvent.removeMonitor(monitor) }
+        if let monitor = localClickMonitor { NSEvent.removeMonitor(monitor) }
+        outsideClickMonitor = nil
+        localClickMonitor = nil
+    }
+
+    deinit { stopWatchingClicks() }
+
+    override func orderOut(_ sender: Any?) {
+        stopWatchingClicks()
+        super.orderOut(sender)
+        didHide?()
+    }
+}
+
+// 桌面模糊由独立的 AppKit 视图持续承担。导航内容和交互玻璃不改变背景采样层。
+final class PanelSurface: NSView {
+    private let blur = NSVisualEffectView()
+
+    init(host: NSView) {
+        super.init(frame: host.frame)
+        blur.frame = bounds
+        blur.autoresizingMask = [.width, .height]
+        blur.blendingMode = .behindWindow
+        blur.material = .popover
+        blur.state = .active
+        let mask = NSImage(size: NSSize(width: 56, height: 56), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 27, yRadius: 27).fill()
+            return true
+        }
+        mask.capInsets = NSEdgeInsets(top: 27, left: 27, bottom: 27, right: 27)
+        mask.resizingMode = .stretch
+        blur.maskImage = mask
+        addSubview(blur)
+        addSubview(host)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private let monitor = SystemMonitor()
-    private let popover = NSPopover()
+    private let panel = MeterPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 620),
+                                   styleMask: [.borderless], backing: .buffered, defer: false)
     private var timer: Timer?
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns"), let icon = NSImage(contentsOfFile: path) {
+            NSApp.applicationIconImage = icon
+        }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
         if let button = item.button {
-            button.action = #selector(togglePopover(_:))
+            button.action = #selector(togglePanel(_:))
             button.target = self
-            button.toolTip = "MacMeter"
+            button.imagePosition = .imageOnly
         }
 
-        popover.behavior = .transient
-        popover.contentSize = NSSize(width: 380, height: 620)
-        let host = NSHostingController(
-            rootView: RootView(monitor: monitor).frame(width: 380, height: 620)
-        )
-        host.preferredContentSize = NSSize(width: 380, height: 620) // 明确面板尺寸，避免宿主视图测量为 0
-        popover.contentViewController = host
-
-        // 面板可见性：用通知（比 KVO 更可靠），只有打开时才更新 @Published 并执行重活
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(popoverDidShow),
-            name: NSPopover.didShowNotification, object: popover)
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(popoverDidClose),
-            name: NSPopover.didCloseNotification, object: popover)
-
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.isReleasedWhenClosed = false
+        panel.hasShadow = true
+        panel.level = .popUpMenu
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
+        panel.hidesOnDeactivate = false
+        panel.delegate = self
+        panel.canDismiss = { [weak self] in self?.monitor.helperInstalling != true }
+        panel.didHide = { [weak self] in
+            self?.monitor.uiActive = false
+            self?.rescheduleSampling()
+            self?.statusItem?.button?.highlight(false)
+        }
         // 刷新定时器（tolerance 允许系统合并定时器唤醒，降低功耗）；频率由控制台设置驱动
         let settings = SettingsStore.shared
-        startTimer(interval: settings.interval)
-        settings.$interval.dropFirst().sink { [weak self] v in self?.startTimer(interval: v) }
+        settings.$barItems.combineLatest(settings.$enabledModules).dropFirst()
+            .receive(on: RunLoop.main).sink { [weak self] _ in
+                self?.monitor.refresh()
+                self?.updateBarTitle()
+            }.store(in: &cancellables)
+        settings.$interval.combineLatest(settings.$backgroundSaving, settings.$tempAlertEnabled)
+            .receive(on: RunLoop.main).sink { [weak self] _ in self?.rescheduleSampling() }
             .store(in: &cancellables)
         monitor.refresh()
         updateBarTitle()
         monitor.fanCapability = monitor.canControlFans   // 风扇能力初始探测
-        CacheCleaner.shared.start()   // 定时缓存清理调度
+        settings.$autoClean.removeDuplicates().receive(on: RunLoop.main).sink { enabled in
+            CacheCleaner.shared.schedule(enabled: enabled)
+        }.store(in: &cancellables)
 
         // 休眠唤醒后 SMC 连接会失效：监听系统唤醒事件自动重连
         let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.monitor.curve.stop()
+        }
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.handleSystemWake()
         }
@@ -60,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleSystemWake() {
         NSLog("[MacMeter] 系统唤醒 → 重连 SMC 并刷新")
         SMC.shared.reconnectIfNeeded(force: true)
+        monitor.invalidateBattery()
         monitor.refresh()
         updateBarTitle()
     }
@@ -68,16 +153,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.removeObserver(self)
     }
 
-    @objc private func popoverDidShow() {
-        NSLog("[MacMeter] 面板已显示")
-        monitor.uiActive = true
-        monitor.refresh()   // 打开瞬间立即填充面板数据，避免显示空白
-        updateBarTitle()
+    func applicationDidResignActive(_ notification: Notification) {
+        panel.dismissIfPossible()
     }
 
-    @objc private func popoverDidClose() {
-        NSLog("[MacMeter] 面板已关闭")
-        monitor.uiActive = false
+    func windowDidResignKey(_ notification: Notification) {
+        // 菜单、确认弹窗和系统权限对话框可能暂时获得焦点。
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.panel.isVisible, !self.panel.isKeyWindow,
+                  NSApp.keyWindow == nil else { return }
+            self.panel.dismissIfPossible()
+        }
     }
 
     /// 双击 / Applications 里的 MacMeter.app（或重复 open 命令）也能打开控制台
@@ -92,7 +178,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.restoreAllFansOnExit()
     }
 
-    private func startTimer(interval: Double) {
+    private func rescheduleSampling() {
+        let interval = SettingsStore.shared.samplingInterval(panelVisible: monitor.uiActive)
+        guard timer?.timeInterval != interval else { return }
         timer?.invalidate()
         let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             guard let self = self else { return }
@@ -103,60 +191,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timer = t
     }
 
-    /// 上次状态栏标题文本：内容不变时跳过重建与重绘（取样显示每秒无条件赋值造成多余开销）
-    private var lastBarTitle: String?
+    private var lastBar: MenuBar?
 
     private func updateBarTitle() {
         guard let button = statusItem?.button else { return }
-        let items = SettingsStore.shared.barItems
-        var parts: [String] = []
-        if items.contains("cpu") { parts.append(String(format: "CPU %.0f%%", monitor.barCPU)) }
-        if items.contains("mem") { parts.append(String(format: "MEM %.0f%%", monitor.barMemFrac * 100)) }
-        if items.contains("temp"), let t = monitor.barTemp { parts.append(String(format: "🌡%.0f°", t)) }
-        if items.contains("fan"), let f = monitor.barFanRPM { parts.append(String(format: "🌀%.0f", f)) }
-        if items.contains("net") {
-            parts.append(String(format: "⬇%@ ⬆%@", Fmt.rateShort(monitor.barNetDown ?? 0), Fmt.rateShort(monitor.barNetUp ?? 0)))
-        }
-        if items.contains("disk") {
-            parts.append(String(format: "R:%@ W:%@", Fmt.rateShort(monitor.barDiskRead ?? 0), Fmt.rateShort(monitor.barDiskWrite ?? 0)))
-        }
-        if items.contains("bat"), let b = monitor.barBattery {
-            parts.append(b.charging ? "🔋\(b.percent)%⚡" : "🔋\(b.percent)%")
-        }
-        if items.contains("pwr"), let w = monitor.barPowerW {
-            parts.append("⚡" + Fmt.watts(w))
-        }
-        if items.contains("chip") {
-            parts.append(monitor.chip.shortName)
-        }
-        if parts.isEmpty { parts = ["MacMeter"] }   // 全关时兜底
-        let title = parts.joined(separator: " ")
-        guard title != lastBarTitle else { return } // 数值无变化：不重建不重绘
-        lastBarTitle = title
-        button.attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
-                .foregroundColor: NSColor.labelColor,
-            ]
-        )
+        let bar = MenuBar(monitor: monitor, items: SettingsStore.shared.barItems)
+        guard bar != lastBar else { return }
+        lastBar = bar
+        button.image = bar.image()
+        button.toolTip = bar.summary
+        button.setAccessibilityLabel(bar.summary)
     }
+
+    // 窗口持有唯一的玻璃底层，SwiftUI 切页时只替换其中的内容。
+    private lazy var panelSurface: NSView = {
+        let frame = panel.contentRect(forFrameRect: panel.frame)
+        let host = NSHostingView(rootView: RootView(monitor: monitor))
+        if #available(macOS 13, *) { host.sizingOptions = [] }
+        host.frame = NSRect(origin: .zero, size: frame.size)
+        host.autoresizingMask = [.width, .height]
+        return PanelSurface(host: host)
+    }()
 
     private func showPanel() {
-        guard let button = statusItem?.button else { return }
-        // 激活应用，避免 transient popover 因应用未激活而秒关
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.becomeKey()
-        NSLog("[MacMeter] show() 完成 isShown=\(popover.isShown)")
+        guard let button = statusItem?.button, let window = button.window,
+              let screen = window.screen ?? NSScreen.main else { return }
+        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+        let frame = screen.visibleFrame.insetBy(dx: 6, dy: 6)
+        let width = min(380, frame.width)
+        let top = min(frame.maxY, anchor.minY - 5)
+        let height = min(620, max(100, top - frame.minY))
+        let x = min(max(anchor.midX - width / 2, frame.minX), frame.maxX - width)
+        panel.setFrame(NSRect(x: x.rounded(), y: top - height, width: width, height: height), display: false)
+        if panel.contentView !== panelSurface { panel.contentView = panelSurface }
+        monitor.uiActive = true
+        rescheduleSampling()
+        monitor.refresh()
+        updateBarTitle()
+        if #available(macOS 14, *) { NSApp.activate() }
+        else { NSApp.activate(ignoringOtherApps: true) }
+        panel.animationBehavior = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? .none : .utilityWindow
+        panel.makeKeyAndOrderFront(nil)
+        panel.watchOutsideClicks(excluding: window)
+        button.highlight(true)
     }
 
-    @objc private func togglePopover(_ sender: Any?) {
-        NSLog("[MacMeter] 状态栏点击触发")
-        if popover.isShown {
-            popover.performClose(sender)
-        } else {
-            showPanel()
-        }
+    @objc private func togglePanel(_ sender: Any?) {
+        if panel.isVisible { panel.orderOut(sender) }
+        else { showPanel() }
     }
 }

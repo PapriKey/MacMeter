@@ -16,12 +16,16 @@ final class CacheCleaner {
 
     private init() {}
 
-    func start() {
+    func schedule(enabled: Bool) {
+        timer?.invalidate()
+        timer = nil
+        guard enabled else { return }
         // 每 30 分钟检查一次是否到达清理时间点
         timer?.invalidate()
         let t = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in
             self?.checkAndClean()
         }
+        t.tolerance = 60
         timer = t
         checkAndClean()   // 启动时也检查（比如错过的时间点）
     }

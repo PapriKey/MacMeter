@@ -5,6 +5,7 @@
  *   macmeter-fanctl status            打印风扇状态（架构/转速/上下限/目标/模式）
  *   macmeter-fanctl set <fan> <rpm>   设置第 <fan> 个风扇为手动模式并写目标转速
  *   macmeter-fanctl auto <fan>        恢复第 <fan> 个风扇为自动模式
+ *   macmeter-fanctl curve <sensor> <low> <high> <count> [slope_tenths]  温控会话，管道关闭即停止
  *   macmeter-fanctl purge             回收文件缓存
  *
  * 支持 Intel（FS! + fpe2）与 Apple Silicon（F0Md/F0md + flt）。
@@ -16,6 +17,10 @@
  *   - 仅执行 SMC 风扇读写与 purge，无其他能力
  */
 #include <IOKit/IOKitLib.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -163,9 +168,8 @@ static int set_manual(int fan) {
         if (!mk) return -1;
         return smc_write_number(mk, 1, 0);
     }
-    int ok = 0;
     uint8_t b[2] = {0}; uint32_t type = 0;
-    smc_read("FS! ", b, 2, &type);
+    if (smc_read("FS! ", b, 2, &type) != 2) return -1;
     uint16_t mask = (uint16_t)((uint16_t)b[0] << 8 | b[1]);
     mask |= (uint16_t)(1u << fan);
     b[0] = (uint8_t)(mask >> 8); b[1] = (uint8_t)(mask & 0xff);
@@ -178,9 +182,8 @@ static int set_auto(int fan) {
         if (!mk) return -1;
         return smc_write_number(mk, 0, 0);
     }
-    int ok = 0;
     uint8_t b[2] = {0}; uint32_t type = 0;
-    smc_read("FS! ", b, 2, &type);
+    if (smc_read("FS! ", b, 2, &type) != 2) return -1;
     uint16_t mask = (uint16_t)((uint16_t)b[0] << 8 | b[1]);
     mask &= (uint16_t)~(1u << fan);
     b[0] = (uint8_t)(mask >> 8); b[1] = (uint8_t)(mask & 0xff);
@@ -201,13 +204,13 @@ static int open_smc(void) {
 }
 
 static int cmd_status(void) {
-    printf("arch=%s\n", is_apple_silicon() ? "apple_silicon" : "intel");
+    printf("arch=%s curve=2\n", is_apple_silicon() ? "apple_silicon" : "intel");
     for (int i = 0; i < 10; i++) {
         char k[8];
         snprintf(k, sizeof(k), "F%dAc", i);
         int ok = 0;
         double rpm = smc_number(k, &ok);
-        if (!ok || rpm <= 0) continue;
+        if (!ok || rpm < 0) continue;
         snprintf(k, sizeof(k), "F%dMn", i);
         double mn = smc_number(k, &ok);
         snprintf(k, sizeof(k), "F%dMx", i);
@@ -222,45 +225,59 @@ static int cmd_status(void) {
     return 0;
 }
 
-static int cmd_set(int fan, int rpm) {
+static int fan_limits(int fan, double *mn, double *mx) {
     char key[8];
-    int ok = 0;
+    int ok;
     snprintf(key, sizeof(key), "F%dMn", fan);
-    double mn = smc_number(key, &ok);
-    if (!ok || mn < 100) mn = 1000;
+    *mn = smc_number(key, &ok);
+    if (!ok || !isfinite(*mn) || *mn < 100) return -1;
     snprintf(key, sizeof(key), "F%dMx", fan);
-    double mx = smc_number(key, &ok);
-    if (!ok || mx <= mn) mx = 6500;
-    double target = rpm;
-    if (target < mn) target = mn;
-    if (target > mx) target = mx;
+    *mx = smc_number(key, &ok);
+    return ok && isfinite(*mx) && *mx > *mn && *mx <= 16000 ? 0 : -1;
+}
 
-    /* M3/M4：thermalmonitord 可能持有风扇；Ftst 存在时先解锁再重试 */
-    int unlocked = 0;
-    if (is_apple_silicon() && key_exists("Ftst")) {
-        if (smc_write_number("Ftst", 1, 0) == 0) {
-            unlocked = 1;
-            sleep(3);
-        }
-    }
-    if (set_manual(fan) != 0) {
-        printf("ERR cannot set manual mode (need root / firmware lock)\n");
-        return 1;
-    }
+static int write_target(int fan, double target) {
+    char key[8];
     snprintf(key, sizeof(key), "F%dTg", fan);
-    if (smc_write_number(key, target, 0) != 0) {
-        printf("ERR write %s\n", key);
+    return smc_write_number(key, target, 0);
+}
+
+static int cmd_set(int fan, int rpm) {
+    double mn, mx;
+    if (fan_limits(fan, &mn, &mx) || rpm < mn || rpm > mx) return 1;
+    if (set_manual(fan)) return 1;
+    if (write_target(fan, rpm)) {
+        set_auto(fan);
         return 1;
     }
-    printf("OK fan%d target=%.0f unlocked=%d\n", fan, target, unlocked);
     return 0;
 }
+
+static int manual_state(int fan) {
+    int ok = 0;
+    if (is_apple_silicon()) {
+        const char *key = mode_key(fan);
+        if (!key) return -1;
+        double mode = smc_number(key, &ok);
+        return ok && (mode == 0 || mode == 1) ? (int)mode : -1;
+    }
+    double mask = smc_number("FS! ", &ok);
+    return ok && mask >= 0 && mask <= 65535 ? ((int)mask >> fan) & 1 : -1;
+}
+
+#include "fan_curve.h"
 
 int main(int argc, char **argv) {
     if (geteuid() != 0) { printf("ERR need root (setuid missing?)\n"); return 2; }
     if (open_smc() != 0) { printf("ERR cannot open AppleSMC\n"); return 2; }
 
     if (argc == 2 && strcmp(argv[1], "status") == 0) return cmd_status();
+    if ((argc == 6 || argc == 7) && strcmp(argv[1], "curve") == 0) {
+        for (int i = 3; i < argc; ++i) {
+            if (!*argv[i] || strlen(argv[i]) > 2 || strspn(argv[i], "0123456789") != strlen(argv[i])) return 2;
+        }
+        return cmd_curve(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), argc == 7 ? atoi(argv[6]) : 10);
+    }
     if (argc == 4 && strcmp(argv[1], "set") == 0) {
         int fan = atoi(argv[2]);
         int rpm = atoi(argv[3]);
@@ -279,6 +296,6 @@ int main(int argc, char **argv) {
         printf("ERR exec /usr/sbin/purge\n");
         return 1;
     }
-    printf("usage: macmeter-fanctl status | set <fan> <rpm> | auto <fan> | purge\n");
+    printf("usage: macmeter-fanctl status | set <fan> <rpm> | auto <fan> | curve <sensor> <low> <high> <count> [slope_tenths] | purge\n");
     return 2;
 }

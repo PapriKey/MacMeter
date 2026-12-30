@@ -122,70 +122,111 @@ struct HotZoneTile: View {
 
 extension RootView {
 
+    var gpuDetail: some View {
+        let title = p.gpu?.cores.map { "GPU · " + String(format: L("%d cores"), $0) } ?? L("GPU activity")
+        return VStack(spacing: 10) {
+            ModuleCard(title: title, icon: MetricIcon.gpu, color: Palette.purple) {
+                HStack {
+                    if let usage = p.gpu?.usage { StatColumn(label: L("Total"), value: String(format: "%.0f%%", usage)) }
+                    Spacer()
+                    if let value = p.gpu?.renderer { StatColumn(label: L("Renderer"), value: String(format: "%.0f%%", value)) }
+                    Spacer()
+                    if let value = p.gpu?.tiler { StatColumn(label: L("Tiler"), value: String(format: "%.0f%%", value)) }
+                    Spacer()
+                    if let temp = p.gpuTemp { StatColumn(label: L("Temperature"), value: String(format: "%.0f°C", temp)) }
+                    if let watts = p.gpuWatts {
+                        Spacer()
+                        StatColumn(label: L("GPU power"), value: String(format: "%.2f W", watts))
+                    }
+                }
+                let memory = p.gpu?.inUse != nil || p.gpu?.allocated != nil
+                let energy = p.gpuWatts != nil || p.history.samples.contains { $0.values[.gpuPower] != nil }
+                if memory || energy {
+                    Picker(L("GPU activity"), selection: $gpuChart.animation(reduceMotion ? nil : .easeInOut(duration: 0.16))) {
+                        Text(L("Utilization")).tag(0)
+                        if memory { Text(L("GPU memory")).tag(1) }
+                        if energy { Text(L("GPU power")).tag(2) }
+                    }.pickerStyle(.segmented).labelsHidden()
+                }
+                ZStack {
+                    if gpuChart == 1 && memory {
+                        trend(.init(.gpuUsed, L("Used"), Palette.mem), .init(.gpuAllocated, L("Allocated"), Palette.cpu))
+                    } else if gpuChart == 2 && energy {
+                        trend(.init(.gpuPower, L("GPU power"), Palette.power))
+                    } else {
+                        trend(.init(.gpu, L("Total"), Palette.purple),
+                              .init(.renderer, L("Renderer"), Palette.cpu),
+                              .init(.tiler, L("Tiler"), Palette.mem))
+                    }
+                }
+                if memory {
+                    HStack {
+                        if let used = p.gpu?.inUse { Text(L("Used") + "  " + Fmt.bytes(used)) }
+                        Spacer()
+                        if let allocated = p.gpu?.allocated { Text(L("Allocated") + "  " + Fmt.bytes(allocated)) }
+                    }.font(.system(size: 12, weight: .medium)).monospacedDigit().foregroundColor(Palette.subGray)
+                }
+            }
+            if !p.videoEngines.isEmpty {
+                ModuleCard(title: L("Video engines"), icon: "film", color: Palette.net) {
+                    HStack {
+                        ForEach(p.videoEngines) { engine in
+                            StatColumn(label: L(engine.id), value: String(engine.connections))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    Text(L("Driver connections, not utilization."))
+                        .font(.system(size: 11)).foregroundColor(Palette.subGray)
+                }
+            }
+            ModuleCard(title: L("GPU time by process"), icon: "chart.bar.fill", color: Palette.purple) {
+                if p.gpuClients.isEmpty {
+                    Text(L("Waiting for GPU time samples")).font(.caption).foregroundColor(Palette.subGray)
+                } else {
+                    ForEach(p.gpuClients.prefix(5)) { client in
+                        HStack(spacing: 8) {
+                            Text(client.id).lineLimit(1).truncationMode(.middle).help(client.id)
+                            Spacer(minLength: 0)
+                            Text(client.api).foregroundColor(Palette.subGray).font(.caption)
+                            MeterBar(fraction: client.fraction, color: Palette.purple).frame(width: 55)
+                            Text(String(format: "%.1f%%", client.fraction * 100)).monospacedDigit()
+                                .frame(width: 52, alignment: .trailing)
+                        }.font(.system(size: 12, weight: .medium)).foregroundColor(Palette.navy)
+                    }
+                    Text(L("Share of observed GPU time in the last interval."))
+                        .font(.caption).foregroundColor(Palette.subGray)
+                }
+            }
+        }
+    }
+
     // 处理器详情
     var cpuDetail: some View {
         let status: (Color, String) = p.cpuTotal < 60 ? (Palette.mem, L("Load normal")) :
             p.cpuTotal < 85 ? (Palette.power, L("Elevated load")) : (Palette.tempRed, L("Busy"))
         return VStack(spacing: 10) {
-            ModuleCard(title: DetailPage.cpu.title, icon: "cpu", color: Palette.cpu) {
-                VStack(alignment: .leading, spacing: 10) {
-                    StatusHeadline(color: status.0, text: status.1,
-                                   sub: p.topCPU.first.map { String(format: "%@ 占 %.0f%%，是占用最多的一项", $0.name, $0.cpu) } ?? L("All processes are light"))
-                    HStack(spacing: 14) {
-                        GaugeRing(progress: p.cpuTotal / 100, color: Palette.cpu, icon: "cpu", size: 62)
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                                Text(String(format: "%.0f", p.cpuTotal))
-                                    .font(.system(size: 26, weight: .bold, design: .rounded)).monospacedDigit()
-                                    .foregroundColor(Palette.navy)
-                                Text("%").font(.system(size: 12, weight: .semibold)).foregroundColor(Palette.subGray)
-                            }
-                            Text(L("usage")).font(.system(size: 10)).foregroundColor(Palette.subGray)
-                        }
-                        Spacer()
-                        StatColumn(label: L("User"), value: String(format: "%.0f%%", p.cpuUser))
-                        StatColumn(label: L("System"), value: String(format: "%.0f%%", p.cpuSystem))
-                        StatColumn(label: L("Temp"), value: p.temps.first(where: { $0.label == "CPU" }).map { String(format: "%.0f°C", $0.value) } ?? "—")
-                    }
-                    if !p.loadavg.isEmpty {
-                        HStack(spacing: 6) {
-                            Text(L("Average load")).font(.system(size: 10.5)).foregroundColor(Palette.subGray)
-                            Text(p.loadavg.map { String(format: "%.2f", $0) }.joined(separator: " · "))
-                                .font(.system(size: 13, weight: .semibold)).monospacedDigit().foregroundColor(Palette.navy)
-                            Spacer()
-                        }
-                    }
+            ModuleCard(title: status.1, icon: MetricIcon.cpu, color: status.0) {
+                HStack {
+                    StatColumn(label: L("Total"), value: String(format: "%.0f%%", p.cpuTotal))
+                    Spacer()
+                    StatColumn(label: L("User"), value: String(format: "%.0f%%", p.cpuUser))
+                    Spacer()
+                    StatColumn(label: L("System"), value: String(format: "%.0f%%", p.cpuSystem))
+                    Spacer()
+                    StatColumn(label: L("Temp"), value: p.cpuTemp.map { String(format: "%.0f°C", $0) } ?? "—")
                 }
             }
-            ModuleCard(title: L("Cores"), icon: "dial.min", color: Palette.cpu) {
-                VStack(alignment: .leading, spacing: 10) {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 5), spacing: 10) {
-                        ForEach(Array(p.cpuCores.enumerated()), id: \.offset) { i, v in
-                            VStack(spacing: 4) {
-                                GaugeRing(progress: v / 100, color: Palette.cpu, icon: "", size: 36)
-                                Text(String(i)).font(.system(size: 9)).foregroundColor(Palette.faintGray)
-                            }
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        Text(String(format: L("%d cores"), p.cpuCores.count))
-                            .font(.system(size: 11, weight: .semibold)).foregroundColor(Palette.navy)
-                        Spacer()
-                        Text(L("Uptime") + " " + uptimeText())
-                            .font(.system(size: 10.5)).foregroundColor(Palette.subGray)
-                    }
-                }
-            }
+            coreBreakdown
             ModuleCard(title: L("CPU · Live"), icon: "waveform", color: Palette.cpu) {
-                VStack(spacing: 8) {
-                    Sparkline(values: p.cpuHistory, color: Palette.cpu).frame(height: 60)
-                    HStack(spacing: 6) {
-                        Pill(text: L("Live"), color: Palette.cpu)
+                trend(.init(.cpu, L("Total"), Palette.cpu),
+                      .init(.cluster("P"), L("Performance"), Palette.purple),
+                      .init(.cluster("E"), L("Efficiency"), Palette.mem))
+                let values = p.history.window(minutes: settings.chartMinutes).compactMap { $0.values[.cpu] }
+                if let peak = values.max() {
+                    HStack {
+                        Pill(text: String(format: "%@ %.0f%%", L("Peak"), peak), color: Palette.cpu)
                         Spacer()
-                        if let peak = p.cpuHistory.max() {
-                            Pill(text: String(format: "%@ %.0f%%", L("Peak"), peak), color: Palette.subGray)
-                        }
-                        Pill(text: String(format: "%@ %.0f%%", L("Average"), p.cpuHistory.isEmpty ? 0 : p.cpuHistory.reduce(0, +) / Double(p.cpuHistory.count)), color: Palette.subGray)
+                        Pill(text: String(format: "%@ %.0f%%", L("Average"), values.reduce(0, +) / Double(values.count)), color: Palette.subGray)
                     }
                 }
             }
@@ -210,10 +251,10 @@ extension RootView {
         let status: (Color, String) = p.memPressureLevel >= 3 ? (Palette.tempRed, L("Memory tight")) :
             p.memPressureLevel == 2 ? (Palette.power, L("Nearly full")) : (Palette.mem, L("Memory normal"))
         return VStack(spacing: 10) {
-            ModuleCard(title: DetailPage.memory.title, icon: "memorychip", color: Palette.mem) {
+            ModuleCard(title: DetailPage.memory.title, icon: MetricIcon.memory, color: Palette.mem) {
                 VStack(alignment: .leading, spacing: 10) {
                     StatusHeadline(color: status.0, text: status.1,
-                                   sub: p.memPressureLevel >= 2 ? L("System is swapping frequently") : L("All processes are light"))
+                                   sub: L("Memory Pressure") + " · " + pressureLabel)
                     HStack(spacing: 14) {
                         GaugeRing(progress: frac, color: Palette.mem, icon: "", size: 62)
                         VStack(alignment: .leading, spacing: 1) {
@@ -238,7 +279,9 @@ extension RootView {
                     }
                 }
             }
-            ModuleCard(title: L("Composition"), icon: "chart.bar.horizontal", color: Palette.mem) {
+
+            ModuleCard(title: L("Composition"), icon: "chart.bar", color: Palette.mem) {
+                trend(.init(.memory, L("Used"), Palette.mem))
                 VStack(alignment: .leading, spacing: 10) {
                     GeometryReader { geo in
                         let total = Swift.max(p.memApp + p.memWired + p.memCompressed + p.memCached + p.memFree, 1)
@@ -295,10 +338,10 @@ extension RootView {
                             helperInstallPurgeAfter = true
                             showHelperInstallPrompt = true
                         }) {
-                            Label(L("Install fan helper"),
+                            Label(L("Install helper"),
                                   systemImage: monitor.helperInstalling ? "arrow.triangle.2.circlepath" : "arrow.down.circle")
                                 .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(monitor.helperInstalled ? Palette.net : .white)
+                                .foregroundColor(Palette.net)
                                 .padding(.horizontal, 10).padding(.vertical, 6)
                                 .background(Capsule().strokeBorder(Palette.net, lineWidth: 1))
                         }
@@ -348,29 +391,29 @@ extension RootView {
         let maxTemp = p.temps.map { $0.value }.max() ?? 0
         let status: (Color, String) = maxTemp < 75 ? (Palette.mem, L("Temperature normal")) :
             maxTemp < 85 ? (Palette.power, L("Slightly high")) : (Palette.tempRed, L("Overheating"))
-        let cpuTemp = p.temps.filter { $0.label == "CPU" || $0.label == "CPU Core" }.map { ($0.value, $0.key) }.max(by: { $0.0 < $1.0 })
-        let gpuTemp = p.temps.filter { $0.label == "GPU" }.map { ($0.value, $0.key) }.max(by: { $0.0 < $1.0 })
-        let memTemp = p.temps.filter { $0.label == "Memory" }.map { ($0.value, $0.key) }.max(by: { $0.0 < $1.0 })
-        let batTemp = p.temps.filter { $0.label == "Battery" }.map { ($0.value, $0.key) }.max(by: { $0.0 < $1.0 })
         return VStack(spacing: 10) {
             ModuleCard(title: DetailPage.temps.title, icon: "flame", color: Palette.tempRed) {
                 VStack(alignment: .leading, spacing: 8) {
                     StatusHeadline(color: status.0, text: status.1, sub: String(format: L("%d sensors detected"), p.temps.count))
+                    if p.cpuTemp != nil { trend(.init(.temperature, "CPU", Palette.tempRed)) }
                 }
             }
-            ModuleCard(title: L("Hot Zones"), icon: "thermometer.medium", color: Palette.tempRed) {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    HotZoneTile(label: L("Processor"), key: cpuTemp?.1 ?? "—", value: cpuTemp?.0, color: Palette.tempRed)
-                    HotZoneTile(label: "GPU", key: gpuTemp?.1 ?? "—", value: gpuTemp?.0, color: Palette.purple)
-                    HotZoneTile(label: L("Memory"), key: memTemp?.1 ?? "—", value: memTemp?.0, color: Palette.mem)
-                    HotZoneTile(label: L("Battery"), key: batTemp?.1 ?? "—", value: batTemp?.0, color: Palette.mem)
+
+            if !p.hotZones.isEmpty {
+                ModuleCard(title: L("Hot Zones"), icon: "thermometer", color: Palette.tempRed) {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        ForEach(p.hotZones) { sensor in
+                            HotZoneTile(label: L(sensor.label == "CPU Core" ? "CPU" : sensor.label),
+                                        key: sensor.key, value: sensor.value, color: tempColor(sensor.value))
+                        }
+                    }
                 }
             }
             ModuleCard(title: L("All sensors"), icon: "sensor.tag.radiowaves.forward", color: Palette.subGray) {
                 // 159 个传感器用 LazyVStack 按需创建视图，避免每次刷新一次性重建全部行
                 LazyVStack(spacing: 9) {
                     ForEach(p.temps) { s in
-                        SensorBarRow(label: s.label, key: s.key, value: s.value)
+                        SensorBarRow(label: L(s.label), key: s.key, value: s.value)
                     }
                 }
             }
@@ -379,16 +422,38 @@ extension RootView {
 
     // 风扇详情
     var fansDetail: some View {
-        VStack(spacing: 10) {
+        LazyVStack(spacing: 10) {
+            if let result = monitor.helperInstallResult, !helperInstallPurgeAfter {
+                HStack {
+                    Text(result).font(.caption).foregroundColor(Palette.subGray)
+                    if !monitor.helperInstalling && (!monitor.fanCapability || monitor.helperOutdated) {
+                        Button(L("Copy install command")) { monitor.copyHelperInstallCommand() }
+                            .controlSize(.small)
+                    }
+                }
+            }
+            if !p.fans.isEmpty {
+                ModuleCard(title: L("Current speed"), icon: "waveform", color: Palette.cyan) {
+                    let colors = [Palette.cyan, Palette.purple, Palette.mem, Palette.power]
+                    let series = p.fans.enumerated().map { index, fan in
+                        TrendChart.Series(.fan(index), fan.name, colors[index % colors.count])
+                    }
+                    TrendChart(history: p.history, minutes: settings.chartMinutes, series: series)
+                }
+            }
+            if !p.fans.isEmpty {
+                FanCurveView(monitor: monitor, curve: monitor.curve)
+            }
             ModuleCard(title: DetailPage.fans.title, icon: "fanblades", color: Palette.cyan) {
                 VStack(spacing: 10) {
                     if monitor.fanCapability {
                         ForEach(Array(p.fans.enumerated()), id: \.element.id) { index, f in
-                            FanControlRow(fan: f, monitor: monitor) { rpm in
+                            FanControlRow(fan: f) { rpm in
                                 monitor.setFanTarget(index: index, rpm: rpm)
                             } onAuto: {
                                 monitor.restoreFanAuto(index: index)
                             }
+                            .disabled(!f.validRange || monitor.curve.active || monitor.externallyControlled(index))
                         }
                     } else {
                         ForEach(p.fans) { f in
@@ -400,12 +465,18 @@ extension RootView {
                                         .font(.system(size: 16, weight: .bold, design: .rounded)).monospacedDigit()
                                         .foregroundColor(Palette.navy)
                                 }
-                                MeterBar(fraction: (f.rpm - f.min) / Swift.max(f.max - f.min, 1), color: Palette.cyan)
+                                if f.validRange {
+                                    MeterBar(fraction: f.rpm / max(f.max, 1), color: Palette.cyan)
+                                    HStack {
+                                        Text(String(format: "%@ %.0f", L("min"), f.min))
+                                        Spacer()
+                                        if let target = f.target { Text(String(format: "%@ %.0f", L("target"), target)) }
+                                        Spacer()
+                                        Text(String(format: "%@ %.0f", L("max"), f.max))
+                                    }.font(.caption).monospacedDigit().foregroundColor(Palette.subGray)
+                                }
                             }
                         }
-                        Text(L("Fan control is locked by your Mac's firmware (common on 2016+ Touch Bar models). Speeds are managed automatically by macOS."))
-                            .font(.system(size: 10)).foregroundColor(Palette.subGray)
-                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -434,14 +505,11 @@ extension RootView {
                         Spacer()
                     }
                     HStack(spacing: 14) {
-                        StatColumn(label: L("Peak Down"), value: Fmt.rate(p.netPeakDown))
-                        StatColumn(label: L("Peak Up"), value: Fmt.rate(p.netPeakUp))
+                        StatColumn(label: L("Peak Down"), value: Fmt.rate(netPeakDown))
+                        StatColumn(label: L("Peak Up"), value: Fmt.rate(netPeakUp))
                         Spacer()
                     }
-                    ZStack {
-                        Sparkline(values: p.downHistory, color: Palette.cpu).frame(height: 44)
-                        Sparkline(values: p.upHistory, color: Palette.net).frame(height: 44).opacity(0.8)
-                    }
+                    trend(.init(.down, L("Down"), Palette.cpu), .init(.up, L("Up"), Palette.net))
                     HStack(spacing: 6) {
                         Pill(text: L("Live"), color: Palette.net)
                         Spacer()
@@ -482,75 +550,57 @@ extension RootView {
                         StatColumn(label: L("Write"), value: Fmt.rate(p.diskWrite))
                         Spacer()
                     }
-                    HStack(spacing: 10) {
-                        MeterBar(fraction: min(p.diskRead / 104_857_600, 1), color: Palette.mem)
-                        MeterBar(fraction: min(p.diskWrite / 104_857_600, 1), color: Palette.power)
-                    }
+                    trend(.init(.read, L("Read"), Palette.mem), .init(.write, L("Write"), Palette.power))
                 }
             }
         }
     }
 
-    // 电源详情：功耗拆分瓦片 + 电池与供电（截图 02/06 版式）
     var powerDetail: some View {
         let pw = p.power
-        let hasBattery = pw?.hasBattery == true || p.battery != nil
         return VStack(spacing: 10) {
-            // 功耗拆分瓦片
-            ModuleCard(title: L("Power Breakdown"), icon: "bolt.fill", color: Palette.power) {
-                // 无数据（nil）的瓦片直接不显示，避免一排 "—"
-                let tiles: [(Color, String, Double?)] = [
-                    (Palette.cpu, L("Chip Power"), pw?.chipWatts),
-                    (Palette.power, L("System Power"), pw?.smcSystemWatts ?? pw?.systemWatts),
-                    (Palette.net, L("Adapter power"), (pw?.adapterWatts != nil && pw?.onAC == true) ? pw?.adapterWatts : nil),
-                ]
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    ForEach(tiles, id: \.1) { t in
-                        if t.2 != nil {
-                            powerTile(color: t.0, label: t.1, value: t.2)
+            if pw?.systemWatts != nil || pw?.chip != nil {
+                ModuleCard(title: L("Power Breakdown"), icon: "bolt.fill", color: Palette.power) {
+                    HStack(spacing: 8) {
+                        if let w = pw?.systemWatts {
+                            powerTile(color: Palette.power, label: L("System Power"), value: w)
+                        }
+                        if let chip = pw?.chip {
+                            powerTile(color: Palette.cpu, label: chip.label, value: chip.watts)
+                                .help("SMC · " + chip.key)
                         }
                     }
+                    trend(.init(.system, L("System Power"), Palette.power),
+                          .init(.chip, pw?.chip?.label ?? L("Chip Power"), Palette.cpu))
                 }
             }
-            // 实时电压电流
-            if pw != nil {
+            if let b = p.battery {
+                batterySupplyCard(b)
+            }
+            if let pw = pw, pw.batteryVolts != nil || pw.batteryAmps != nil {
                 ModuleCard(title: L("Live Voltage & Current"), icon: "waveform.path.ecg", color: Palette.net) {
-                    VStack(spacing: 8) {
-                        if let bv = pw?.batteryVolts, pw?.hasBattery == true {
-                            kvRow(label: L("Battery voltage"), value: String(format: "%.3f V", bv))
-                        }
-                        if let ba = pw?.batteryAmps, pw?.hasBattery == true {
-                            kvRow(label: L("Battery current"),
-                                  value: abs(ba) < 0.1
-                                    ? String(format: "%.0f mA (%@)", abs(ba) * 1000, ba >= 0 ? L("charging") : L("discharging"))
-                                    : String(format: "%.2f A (%@)", abs(ba), ba >= 0 ? L("charging") : L("discharging")))
-                        }
-                        if let av = pw?.adapterVolts, pw?.onAC == true {
-                            kvRow(label: L("Adapter voltage (rated)"), value: String(format: "%.2f V", av))
-                        }
-                        if let aa = pw?.adapterAmps, pw?.onAC == true {
-                            kvRow(label: L("Adapter current (rated)"), value: String(format: "%.2f A", aa))
-                        }
-                        if hasBattery || pw?.onAC == true {
-                            Text(L("Battery V/I update live — values are tiny on a full battery; adapter V/I are the rated specs"))
-                                .font(.system(size: 10)).foregroundColor(Palette.subGray)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text(L("Desktop models have no battery voltage/current; system power is reported above."))
-                                .font(.system(size: 10.5)).foregroundColor(Palette.subGray)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                    if let v = pw.batteryVolts {
+                        kvRow(label: L("Battery voltage"), value: String(format: "%.2f V", v))
+                    }
+                    if let a = pw.batteryAmps {
+                        let current = abs(a) < 0.1 ? String(format: "%.0f mA", abs(a) * 1000)
+                                                  : String(format: "%.2f A", abs(a))
+                        let mode = a == 0 ? "" : " · " + (a > 0 ? L("charging") : L("discharging"))
+                        kvRow(label: L("Battery current"), value: current + mode)
                     }
                 }
             }
-            // 电池与供电（有电池的机型）
-            if hasBattery {
-                batterySupplyCard
+            if let pw = pw, pw.adapterWatts != nil || pw.adapterVolts != nil || pw.adapterAmps != nil {
+                ModuleCard(title: L("Power Adapter"), icon: "powerplug", color: Palette.net) {
+                    if let w = pw.adapterWatts { kvRow(label: L("Adapter rating"), value: Fmt.watts(w)) }
+                    if let v = pw.adapterVolts { kvRow(label: L("Adapter voltage (rated)"), value: String(format: "%.2f V", v)) }
+                    if let a = pw.adapterAmps { kvRow(label: L("Adapter current (rated)"), value: String(format: "%.2f A", a)) }
+                }
             }
         }
     }
 
-    private func kvRow(label: String, value: String) -> some View {
+    func kvRow(label: String, value: String) -> some View {
         HStack {
             Text(label).font(.system(size: 11)).foregroundColor(Palette.subGray)
             Spacer()
@@ -558,84 +608,44 @@ extension RootView {
         }
     }
 
-    private func powerTile(color: Color, label: String, value: Double?) -> some View {
-        HStack(spacing: 8) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(label).font(.system(size: 11, weight: .medium)).foregroundColor(Palette.navy.opacity(0.72))
-            Spacer()
+    private func powerTile(color: Color, label: String, value: Double) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Circle().fill(color).frame(width: 7, height: 7)
+                Text(label).font(.system(size: 11, weight: .medium)).foregroundColor(Palette.subGray)
+            }
+            Text(String(format: "%.1f W", value))
+                .font(.system(size: 21, weight: .bold, design: .rounded))
+                .monospacedDigit().foregroundColor(Palette.navy)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.tileBg))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.line, lineWidth: 1))
-        .overlay(alignment: .trailing) {
-            Text(value.map { String(format: "%.1f W", $0) } ?? "—")
-                .font(.system(size: 14, weight: .bold, design: .rounded))
-                .monospacedDigit()
-                .foregroundColor(Palette.navy)
-                .padding(.trailing, 10)
-        }
-        .frame(height: 52)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Palette.tileBg))
     }
 
-    // 电池与供电：AC → System → 电池 流向 + 健康圆环 + 容量条
-    private var batterySupplyCard: some View {
-        let b = p.battery
-        let pw = p.power
-        let flowIn = pw?.adapterWatts ?? pw?.systemWatts
-        let flowBattery = pw?.systemWatts ?? 0
-        return ModuleCard(title: L("Battery & Power"), icon: "battery.100", color: Palette.mem) {
-            VStack(alignment: .leading, spacing: 10) {
-                // 功率流向：AC → System → 电池
-                HStack(spacing: 8) {
-                    flowChip(label: "AC", watts: pw?.onAC == true ? (flowIn ?? 0) : 0, color: Palette.mem)
-                    Image(systemName: "arrow.right").font(.system(size: 11, weight: .bold)).foregroundColor(Palette.mem)
-                    flowChip(label: "System", watts: flowIn ?? 0, color: Palette.cpu)
-                    Image(systemName: "arrow.right").font(.system(size: 11, weight: .bold)).foregroundColor(Palette.cpu)
-                    flowChip(label: L("Battery"), watts: flowBattery, color: Palette.power)
+    private func batterySupplyCard(_ b: BatteryInfo) -> some View {
+        ModuleCard(title: L("Battery & Power"), icon: "battery.100", color: Palette.mem) {
+            HStack(spacing: 8) {
+                miniRing(progress: Double(b.percent) / 100, icon: "battery.100", color: Palette.mem,
+                         label: b.charging ? L("Charging") : b.acPowered ? L("AC Power") : L("On battery"),
+                         value: "\(b.percent)%")
+                if let health = b.health {
+                    miniRing(progress: health / 100, icon: "heart.fill", color: Palette.mem,
+                             label: L("Max capacity"), value: String(format: "%.0f%%", health))
                 }
-                // 健康四联圆环
-                HStack(spacing: 10) {
-                    miniRing(progress: Double(b?.percent ?? 0) / 100, icon: "battery.100", color: Palette.mem, label: L("Battery"), value: "\(b?.percent ?? 0)%")
-                    miniRing(progress: (b?.health ?? 0) / 100, icon: "heart.fill", color: Palette.mem, label: L("Max capacity"), value: (b?.health ?? 0).map { String(format: "%.0f%%", $0) } ?? "—")
-                    miniRing(progress: min((b?.tempC ?? 0) / 60, 1), icon: "thermometer.medium", color: Palette.power, label: L("Temp"), value: (b?.tempC ?? 0).map { String(format: "%.0f °C", $0) } ?? "—")
-                    miniRing(progress: min(Double(b?.cycles ?? 0) / 1000, 1), icon: "arrow.triangle.2.circlepath", color: Palette.net, label: L("Cycles"), value: b?.cycles.map { "\($0)" } ?? "—")
+                if let temp = b.tempC ?? p.temps.first(where: { $0.label == "Battery" })?.value {
+                    miniRing(progress: temp / 60, icon: "thermometer", color: Palette.power,
+                             label: L("Temp"), value: String(format: "%.0f °C", temp))
                 }
-                // 容量条
-                if let mx = b?.maxMah, let d = b?.designMah, d > 0 {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(L("Capacity")).font(.system(size: 10.5)).foregroundColor(Palette.subGray)
-                            Spacer()
-                            Text(String(format: "%d%%", Int(Double(mx) / Double(d) * 100)))
-                                .font(.system(size: 11, weight: .semibold)).monospacedDigit().foregroundColor(Palette.navy)
-                        }
-                        MeterBar(fraction: Double(mx) / Double(d), color: Palette.mem)
-                        HStack {
-                            Text("max \(mx) mAh").font(.system(size: 9)).foregroundColor(Palette.faintGray)
-                            Spacer()
-                            Text("design \(d) mAh").font(.system(size: 9)).foregroundColor(Palette.faintGray)
-                        }
-                    }
+                if let cycles = b.cycles {
+                    miniRing(progress: Double(cycles) / 1000, icon: "arrow.triangle.2.circlepath", color: Palette.net,
+                             label: L("Cycles"), value: "\(cycles)")
                 }
-                Text(L("Max capacity comes from macOS reporting; raw capacity may differ. Battery status: normal"))
-                    .font(.system(size: 9)).foregroundColor(Palette.faintGray)
-                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let mx = b.maxMah, let d = b.designMah {
+                kvRow(label: L("Full / Design"), value: "\(mx) / \(d) mAh")
             }
         }
-    }
-
-    private func flowChip(label: String, watts: Double, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(label).font(.system(size: 10)).foregroundColor(Palette.subGray)
-            Text(String(format: "%.2f W", watts))
-                .font(.system(size: 13, weight: .bold, design: .rounded))
-                .monospacedDigit()
-                .foregroundColor(Palette.navy)
-        }
-        .padding(.horizontal, 10).padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(color.opacity(0.12)))
     }
 
     private func miniRing(progress: Double, icon: String, color: Color, label: String, value: String) -> some View {

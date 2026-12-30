@@ -45,7 +45,7 @@ func runLaunchctl(_ args: [String]) -> Bool {
 // MARK: - 监控模块定义
 
 enum MonitorModule: String, CaseIterable, Identifiable {
-    case overview, thermals, fans, network, disk, power
+    case overview, thermals, fans, ports, network, disk, power
     var id: String { rawValue }
 
     var title: String {
@@ -55,6 +55,7 @@ enum MonitorModule: String, CaseIterable, Identifiable {
         case .fans: return L("Fans")
         case .network: return L("Network")
         case .disk: return L("Disk")
+        case .ports: return L("Ports & devices")
         case .power: return L("Power")
         }
     }
@@ -62,10 +63,11 @@ enum MonitorModule: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .overview: return "gauge"
-        case .thermals: return "thermometer.medium"
+        case .thermals: return "thermometer"
         case .fans: return "fanblades"
         case .network: return "arrow.up.arrow.down"
         case .disk: return "internaldrive"
+        case .ports: return "cable.connector"
         case .power: return "bolt"
         }
     }
@@ -87,12 +89,23 @@ final class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(interval, forKey: "refreshInterval") }
     }
 
-    /// 菜单栏是否显示温度（保留旧开关的兼容）
-    @Published var showBarTemp: Bool {
-        didSet { UserDefaults.standard.set(showBarTemp, forKey: "showBarTemp") }
+    @Published var backgroundSaving: Bool {
+        didSet { UserDefaults.standard.set(backgroundSaving, forKey: "backgroundSaving") }
     }
 
-    /// 菜单栏显示内容项：cpu / mem / temp / fan / net / disk / bat
+    func samplingInterval(panelVisible: Bool) -> Double {
+        Self.samplingInterval(interval, panelVisible: panelVisible, saving: backgroundSaving, alerts: tempAlertEnabled)
+    }
+
+    static func samplingInterval(_ selected: Double, panelVisible: Bool, saving: Bool, alerts: Bool) -> Double {
+        saving && !panelVisible && !alerts ? max(selected, 10) : selected
+    }
+
+    @Published var chartMinutes: Int {
+        didSet { UserDefaults.standard.set(chartMinutes, forKey: "chartMinutes") }
+    }
+
+    /// 菜单栏显示项
     @Published var barItems: Set<String> {
         didSet { UserDefaults.standard.set(Array(barItems), forKey: "barItems") }
     }
@@ -148,32 +161,35 @@ final class SettingsStore: ObservableObject {
             enabledModules = Set(MonitorModule.allCases.map(\.rawValue))
         }
         let v = d.double(forKey: "refreshInterval")
-        interval = (v >= 1 && v <= 30) ? v : 2.0
-        showBarTemp = d.object(forKey: "showBarTemp") == nil ? true : d.bool(forKey: "showBarTemp")
-        if let savedBar = d.stringArray(forKey: "barItems") {
-            barItems = Set(savedBar)
+        interval = [1.0, 2, 5, 10].contains(v) ? v : 5
+        backgroundSaving = d.object(forKey: "backgroundSaving") as? Bool ?? true
+        let period = d.integer(forKey: "chartMinutes")
+        chartMinutes = History.periods.contains(period) ? period : 10
+        let defaults: Set<String> = ["cpu", "mem", "temp", "pwr"]
+        if let saved = d.stringArray(forKey: "barItems") {
+            let items = Set(saved).subtracting(["chip"])
+            barItems = items == ["cpu", "mem", "temp"] && !d.bool(forKey: "stackedBar")
+                ? defaults : items
         } else {
-            barItems = ["cpu", "mem", "temp"]   // 与旧版行为一致
+            barItems = defaults
         }
         autoClean = d.bool(forKey: "autoClean") // 默认关闭
         let h = d.integer(forKey: "cleanIntervalHours")
         cleanIntervalHours = (h == 6 || h == 12 || h == 24) ? h : 24
         lastCleanAt = d.object(forKey: "lastCleanAt") as? Date
         lastCleanResult = d.string(forKey: "lastCleanResult")
-        tempAlertEnabled = d.object(forKey: "tempAlertEnabled") == nil ? true : d.bool(forKey: "tempAlertEnabled")
+        tempAlertEnabled = d.bool(forKey: "tempAlertEnabled")
         let th = d.integer(forKey: "tempAlertThreshold")
         tempAlertThreshold = (th >= 70 && th <= 100) ? th : 90
         launchAtLogin = d.bool(forKey: "launchAtLogin")
+        if !d.bool(forKey: "stackedBar") {
+            d.set(Array(barItems), forKey: "barItems")
+            d.set(true, forKey: "stackedBar")
+        }
         bootstrapped = true
     }
 
     func isEnabled(_ m: MonitorModule) -> Bool {
         enabledModules.contains(m.rawValue)
-    }
-
-    /// 兼容旧开关：菜单栏温度由 barItems 驱动
-    var barShowsTemp: Bool {
-        get { barItems.contains("temp") }
-        set { if newValue { barItems.insert("temp") } else { barItems.remove("temp") } }
     }
 }
