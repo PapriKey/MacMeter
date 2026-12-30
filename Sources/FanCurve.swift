@@ -57,8 +57,7 @@ final class FanCurve: ObservableObject {
     }
 
     func start(monitor: SystemMonitor) {
-        guard !active, range.valid, monitor.curveAvailable, let key = monitor.curveSensor,
-              !monitor.panel.fans.isEmpty, monitor.panel.fans.allSatisfy({ !$0.forced }) else { return }
+        guard !active, range.valid, monitor.curveAvailable, let key = monitor.curveSensor else { return }
         let task = Process()
         let pipe = Pipe()
         task.executableURL = URL(fileURLWithPath: SystemMonitor.helperPath)
@@ -75,8 +74,11 @@ final class FanCurve: ObservableObject {
                 self.process = nil
                 self.control = nil
                 if task.terminationStatus != 0 {
-                    self.error = L(task.terminationStatus == 3 || task.terminationReason == .uncaughtSignal
-                                   ? "Check automatic fan control" : "Curve stopped")
+                    if task.terminationStatus == 3 || task.terminationReason == .uncaughtSignal {
+                        self.error = L("Check automatic fan control")
+                    } else {
+                        self.error = L(task.terminationStatus == 4 ? "System retained fan control" : "Curve stopped")
+                    }
                 }
             }
         }

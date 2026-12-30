@@ -244,3 +244,10 @@
 "Stop the curve before changing the helper." = "Stop the curve before changing the helper.";
 "Background saving" = "Background saving · 10s";
 "Refresh every 10 seconds when closed unless temperature alerts are on." = "Refresh every 10 seconds when closed unless temperature alerts are on.";
+"System auto" = "System auto";
+"Mode unavailable" = "Unknown mode";
+"Curve control" = "Curve";
+"External control" = "External";
+"Fan mode unreadable" = "Cannot read the fan mode. Speed control is unavailable.";
+"System retained fan control" = "The system declined or reclaimed fan control. The curve has stopped.";
+"Update to control system-managed fans" = "Update the helper to recognize system-managed fans.";

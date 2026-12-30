@@ -1,6 +1,22 @@
 import Foundation
 import IOKit
 
+// F?Md 是枚举。3 表示系统热管理接管，停转和运行时都可能出现。
+enum FanMode {
+    case automatic, system, manual, unknown
+
+    init(smcValue: Double?) {
+        switch smcValue {
+        case 0: self = .automatic
+        case 1: self = .manual
+        case 3: self = .system
+        default: self = .unknown
+        }
+    }
+
+    var managedBySystem: Bool { self == .automatic || self == .system }
+}
+
 // MARK: - AppleSMC user-client ABI（对齐 osx-cpu-temp / smc-fuzzer 的 C 布局）
 //
 // 协议：selector 固定为 KERNEL_INDEX_SMC = 2，命令放在 data8 字段：
@@ -185,20 +201,14 @@ final class SMC {
         return UInt16(v.bytes[0]) << 8 | UInt16(v.bytes[1])
     }
 
-    /// 风扇是否处于手动模式（跨架构统一入口）
-    /// - Intel：`FS! ` 的 bit n；M 系列没有 FS! 键，改用 `F?Md`（大写，M1–M4）
-    ///   或 `F?md`（小写，M5），值为 1 表示手动。
-    /// - 读取失败时返回 nil（调用方据此保留上次状态，不要误判为自动）。
-    func fanIsManual(_ index: Int) -> Bool? {
+    func fanMode(_ index: Int) -> FanMode {
         if let mask = fanManualMask() {
-            return (mask >> UInt16(index)) & 1 == 1
+            return (mask >> UInt16(index)) & 1 == 1 ? .manual : .automatic
         }
-        // Apple Silicon：模式键按代际大小写不同，逐个探测
         for key in [String(format: "F%dMd", index), String(format: "F%dmd", index)] {
-            guard let v = raw(key), v.size >= 1 else { continue }
-            if let val = Self.decode(v) { return val >= 0.5 }
+            if let v = raw(key) { return FanMode(smcValue: Self.decode(v)) }
         }
-        return nil
+        return .unknown
     }
 
     /// 读取目标转速（Intel=fpe2，Apple Silicon=flt，统一走 decode）

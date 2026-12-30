@@ -1,12 +1,35 @@
 // 依赖调用方提供的 SMC 和风扇读写函数，测试使用内存替身。
 #pragma once
 
+// Apple Silicon 的 3 是系统热管理，1 才是手动。未知值不可接管。
+static int system_managed(int mode) { return mode == 0 || mode == 3; }
+
+static int restore_auto(int fan) {
+    int mode = fan_mode(fan);
+    if (system_managed(mode)) return 0;
+    if (mode != 1 || set_auto(fan)) return -1;
+    return system_managed(fan_mode(fan)) ? 0 : -1;
+}
+
+static int cmd_set(int fan, int rpm, int adjust) {
+    double mn, mx;
+    if (fan_limits(fan, &mn, &mx) || rpm < mn || rpm > mx) return 1;
+    int mode = fan_mode(fan);
+    if (adjust ? mode != 1 : !system_managed(mode)) return 1;
+    if (mode != 1 && set_manual(fan)) return 4;
+    if (fan_mode(fan) != 1 || write_target(fan, rpm)) {
+        if (mode != 1 && restore_auto(fan)) return 3;
+        return 1;
+    }
+    return 0;
+}
+
 static int release_curve(unsigned *owned) {
     for (int attempt = 0; attempt < 3 && *owned; ++attempt) {
         for (int i = 0; i < 10; ++i) {
             unsigned bit = 1u << i;
             if (!(*owned & bit)) continue;
-            if (!set_auto(i) && manual_state(i) == 0) *owned &= ~bit;
+            if (!restore_auto(i)) *owned &= ~bit;
         }
         if (*owned) usleep(100000);
     }
@@ -28,7 +51,7 @@ static int cmd_curve(const char *sensor, int low, int high, int count, int slope
     if (smc_number("FNum", &ok) != count || !ok) return 1;
     double mn[10], mx[10], last[10] = {0};
     for (int i = 0; i < count; ++i) {
-        if (manual_state(i) != 0 || fan_limits(i, &mn[i], &mx[i])) return 1;
+        if (!system_managed(fan_mode(i)) || fan_limits(i, &mn[i], &mx[i])) return 1;
     }
     signal(SIGTERM, stop_curve);
     signal(SIGHUP, stop_curve);
@@ -49,12 +72,16 @@ static int cmd_curve(const char *sensor, int low, int high, int count, int slope
             for (int i = 0; i < count; ++i) {
                 unsigned bit = 1u << i;
                 int active = (owned & bit) != 0;
-                if (manual_state(i) != active) goto finish;
+                int mode = fan_mode(i);
+                if (active && system_managed(mode)) { status = 4; goto finish; }
+                if (active ? mode != 1 : !system_managed(mode)) goto finish;
                 double target = mn[i] + (mx[i] - mn[i]) * fraction;
                 if (active && fabs(last[i] - target) < 50 && (fraction < 1 || last[i] == target)) continue;
                 if (!active) {
-                    if (set_manual(i)) goto finish;
+                    // 仅请求正常的手动模式。固件拒绝或系统接管时退出，不覆盖热管理。
+                    if (set_manual(i)) { status = 4; goto finish; }
                     owned |= bit;
+                    if (fan_mode(i) != 1) { status = 4; goto finish; }
                 }
                 if (write_target(i, target)) goto finish;
                 last[i] = target;

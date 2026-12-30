@@ -1,13 +1,8 @@
 import SwiftUI
 
 extension View {
-    @ViewBuilder
-    func navigationGlass<S: Shape>(_ shape: S, interactive: Bool = true) -> some View {
-        if #available(macOS 26, *) {
-            glassEffect(.clear.interactive(interactive), in: shape)
-        } else {
-            background(.ultraThinMaterial, in: shape)
-        }
+    func navigationGlass<S: Shape>(_ shape: S) -> some View {
+        modifier(InteractiveGlass(shape: shape, persistent: true))
     }
 
     func dataSurface(radius: CGFloat = 17) -> some View {
@@ -57,6 +52,56 @@ struct PanelBackdrop: View {
                                                                      .white.opacity(0.24)],
                                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                                             lineWidth: 0.8))
+        }
+    }
+}
+
+// 保留卡片原有尺寸与背景。仅指针所在的按钮启用交互玻璃，滚出或切页时重置。
+struct GlassHoverStyle<S: Shape>: ButtonStyle {
+    let shape: S
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.modifier(InteractiveGlass(shape: shape, pressed: configuration.isPressed))
+    }
+}
+
+private struct InteractiveGlass<S: Shape>: ViewModifier {
+    let shape: S
+    var persistent = false
+    var pressed = false
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        let active = enabled && (hovering || pressed)
+        content
+            .contentShape(shape)
+            .background {
+                if #available(macOS 26, *), !opaque {
+                    let idle: Glass = persistent ? .clear.interactive() : .identity
+                    Color.clear.glassEffect(active ? .clear.tint(.accentColor.opacity(0.17)).interactive() : idle, in: shape)
+                } else {
+                    if persistent { shape.fill(.ultraThinMaterial) }
+                    shape.fill(Color.accentColor.opacity(active ? 0.12 : 0))
+                }
+            }
+            .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
+            .opacity(enabled ? 1 : 0.55)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: active)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: pressed)
+            .onHover { hovering = $0 }
+            .onDisappear { hovering = false }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func glassAction() -> some View {
+        if #available(macOS 26, *) {
+            buttonStyle(.glass)
+        } else {
+            buttonStyle(.bordered)
         }
     }
 }

@@ -80,7 +80,7 @@ struct TrendChart: View {
         let end = samples.last?.time ?? 0
         VStack(spacing: 6) {
             if !compact {
-                HStack(spacing: 12) {
+                HStack(spacing: 3) {
                     ForEach(metrics, id: \.metric) { line in
                         let legend = HStack(spacing: 4) {
                             Circle().fill(line.color).frame(width: 6, height: 6)
@@ -91,8 +91,9 @@ struct TrendChart: View {
                                 selected = selected == line.metric ? nil : line.metric
                             } label: {
                                 legend.opacity(focused.isEmpty || selected == line.metric ? 1 : 0.45)
+                                    .padding(.horizontal, 5).padding(.vertical, 2)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(GlassHoverStyle(shape: Capsule()))
                             .help(L("Isolate or compare"))
                         } else {
                             legend

@@ -94,7 +94,7 @@ struct SettingsView: View {
                                 ? String(format: L("Freed %@ (%d items)"), Fmt.bytes(freed), count)
                                 : L("Nothing to clean")
                         }
-                    }.controlSize(.small)
+                    }.glassAction().controlSize(.small)
                 }.padding(.vertical, 6)
             }
         }

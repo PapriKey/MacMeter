@@ -244,3 +244,10 @@
 "Stop the curve before changing the helper." = "请先停止温控，再更改辅助工具。";
 "Background saving" = "后台节能 · 10 秒";
 "Refresh every 10 seconds when closed unless temperature alerts are on." = "收起面板后每 10 秒刷新一次。启用温度告警时保持原频率。";
+"System auto" = "系统自动";
+"Mode unavailable" = "模式未知";
+"Curve control" = "温控中";
+"External control" = "外部控制";
+"Fan mode unreadable" = "暂时无法读取风扇模式，已暂停调速。";
+"System retained fan control" = "系统未允许调速或已重新接管，温控已停止。";
+"Update to control system-managed fans" = "请先更新辅助工具，以识别系统自动模式。";

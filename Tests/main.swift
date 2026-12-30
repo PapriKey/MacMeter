@@ -19,6 +19,12 @@ assert(load(nil, nil, true, 12, 2) == nil)
 assert(load(nil, nil, false, 12, -2) == 24)
 assert(load(0, 0, false, 12, 0) == nil)
 
+assert(FanMode(smcValue: 0).managedBySystem)
+assert(FanMode(smcValue: 3) == .system && FanMode(smcValue: 3).managedBySystem)
+assert(FanMode(smcValue: 1) == .manual && !FanMode.manual.managedBySystem)
+for value: Double? in [nil, -1, 0.5, 2, 4, .nan, .infinity] {
+    assert(FanMode(smcValue: value) == .unknown && !FanMode.unknown.managedBySystem)
+}
 let count = SMC.detectedFanCount
 assert(count(0, { _ in nil }) == 0)
 assert(count(0, { _ in 0 }) == 0)
@@ -134,3 +140,16 @@ for seconds in [1.0, 2, 5, 10] {
     assert(SettingsStore.samplingInterval(seconds, panelVisible: false, saving: false, alerts: false) == seconds)
 }
 print("SF Symbols and foreground, background and alert intervals passed.")
+
+let fanMonitor = SystemMonitor()
+fanMonitor.fanCapability = true
+for mode: FanMode in [.system, .automatic, .unknown, .manual] {
+    fanMonitor.panel.fans = [FanInfo(name: "Fan 1", rpm: 0, min: 2317, max: 6800, target: nil, mode: mode)]
+    assert(fanMonitor.canEditFan(0) == mode.managedBySystem)
+    assert(!fanMonitor.ownsFan(0))
+    assert(!fanMonitor.canEditFan(1))
+}
+fanMonitor.helperInstalling = true
+fanMonitor.panel.fans[0].mode = .system
+assert(!fanMonitor.canEditFan(0))
+print("System, parked, unknown and external fan control checks passed.")

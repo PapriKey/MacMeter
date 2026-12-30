@@ -327,11 +327,8 @@ extension RootView {
                         Button(action: { monitor.purgeMemory() }) {
                             Label(L("Clean memory"), systemImage: "sparkles")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 12).padding(.vertical, 6)
-                                .background(Capsule().fill(monitor.helperInstalled ? Palette.net : Palette.faintGray))
                         }
-                        .buttonStyle(.plain)
+                        .glassAction()
                         .disabled(monitor.purging || monitor.helperInstalling)
                         // 安装辅助工具（同一 helper 兼管风扇调速与 purge；点击先弹确认提示）
                         Button(action: {
@@ -341,11 +338,8 @@ extension RootView {
                             Label(L("Install helper"),
                                   systemImage: monitor.helperInstalling ? "arrow.triangle.2.circlepath" : "arrow.down.circle")
                                 .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(Palette.net)
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(Capsule().strokeBorder(Palette.net, lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
+                        .glassAction()
                         .disabled(monitor.helperInstalling)
                         Spacer()
                     }
@@ -427,56 +421,35 @@ extension RootView {
                 HStack {
                     Text(result).font(.caption).foregroundColor(Palette.subGray)
                     if !monitor.helperInstalling && (!monitor.fanCapability || monitor.helperOutdated) {
-                        Button(L("Copy install command")) { monitor.copyHelperInstallCommand() }
+                        Button(L("Copy install command")) { monitor.copyHelperInstallCommand() }.glassAction()
                             .controlSize(.small)
                     }
                 }
             }
             if !p.fans.isEmpty {
+                let colors = [Palette.cyan, Palette.purple, Palette.mem, Palette.power]
                 ModuleCard(title: L("Current speed"), icon: "waveform", color: Palette.cyan) {
-                    let colors = [Palette.cyan, Palette.purple, Palette.mem, Palette.power]
                     let series = p.fans.enumerated().map { index, fan in
                         TrendChart.Series(.fan(index), fan.name, colors[index % colors.count])
                     }
                     TrendChart(history: p.history, minutes: settings.chartMinutes, series: series)
                 }
-            }
-            if !p.fans.isEmpty {
-                FanCurveView(monitor: monitor, curve: monitor.curve)
-            }
-            ModuleCard(title: DetailPage.fans.title, icon: "fanblades", color: Palette.cyan) {
-                VStack(spacing: 10) {
-                    if monitor.fanCapability {
-                        ForEach(Array(p.fans.enumerated()), id: \.element.id) { index, f in
-                            FanControlRow(fan: f) { rpm in
-                                monitor.setFanTarget(index: index, rpm: rpm)
-                            } onAuto: {
-                                monitor.restoreFanAuto(index: index)
-                            }
-                            .disabled(!f.validRange || monitor.curve.active || monitor.externallyControlled(index))
+                FanCurveView(monitor: monitor, curve: monitor.curve) {
+                    helperInstallPurgeAfter = false
+                    showHelperInstallPrompt = true
+                }
+                ModuleCard(title: DetailPage.fans.title, icon: "fanblades", color: Palette.cyan) {
+                    ForEach(Array(p.fans.enumerated()), id: \.element.id) { index, fan in
+                        if index != 0 { Divider() }
+                        let editable = monitor.canEditFan(index)
+                        FanControlRow(fan: fan, color: colors[index % colors.count],
+                                      editable: editable, owned: monitor.ownsFan(index),
+                                      curveActive: monitor.curve.active) { rpm in
+                            monitor.setFanTarget(index: index, rpm: rpm)
+                        } onAuto: {
+                            monitor.restoreFanAuto(index: index)
                         }
-                    } else {
-                        ForEach(p.fans) { f in
-                            VStack(spacing: 5) {
-                                HStack {
-                                    Text(f.name).font(.system(size: 12)).foregroundColor(Palette.navy)
-                                    Spacer()
-                                    Text(String(format: "%.0f RPM", f.rpm))
-                                        .font(.system(size: 16, weight: .bold, design: .rounded)).monospacedDigit()
-                                        .foregroundColor(Palette.navy)
-                                }
-                                if f.validRange {
-                                    MeterBar(fraction: f.rpm / max(f.max, 1), color: Palette.cyan)
-                                    HStack {
-                                        Text(String(format: "%@ %.0f", L("min"), f.min))
-                                        Spacer()
-                                        if let target = f.target { Text(String(format: "%@ %.0f", L("target"), target)) }
-                                        Spacer()
-                                        Text(String(format: "%@ %.0f", L("max"), f.max))
-                                    }.font(.caption).monospacedDigit().foregroundColor(Palette.subGray)
-                                }
-                            }
-                        }
+                        .id(editable) // 调速权限改变后丢弃未提交的草稿
                     }
                 }
             }

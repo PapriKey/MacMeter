@@ -4,6 +4,7 @@
  * 用法:
  *   macmeter-fanctl status            打印风扇状态（架构/转速/上下限/目标/模式）
  *   macmeter-fanctl set <fan> <rpm>   设置第 <fan> 个风扇为手动模式并写目标转速
+ *   macmeter-fanctl adjust <fan> <rpm>  调整已手动接管的风扇
  *   macmeter-fanctl auto <fan>        恢复第 <fan> 个风扇为自动模式
  *   macmeter-fanctl curve <sensor> <low> <high> <count> [slope_tenths]  温控会话，管道关闭即停止
  *   macmeter-fanctl purge             回收文件缓存
@@ -204,7 +205,7 @@ static int open_smc(void) {
 }
 
 static int cmd_status(void) {
-    printf("arch=%s curve=2\n", is_apple_silicon() ? "apple_silicon" : "intel");
+    printf("arch=%s curve=3\n", is_apple_silicon() ? "apple_silicon" : "intel");
     for (int i = 0; i < 10; i++) {
         char k[8];
         snprintf(k, sizeof(k), "F%dAc", i);
@@ -242,24 +243,13 @@ static int write_target(int fan, double target) {
     return smc_write_number(key, target, 0);
 }
 
-static int cmd_set(int fan, int rpm) {
-    double mn, mx;
-    if (fan_limits(fan, &mn, &mx) || rpm < mn || rpm > mx) return 1;
-    if (set_manual(fan)) return 1;
-    if (write_target(fan, rpm)) {
-        set_auto(fan);
-        return 1;
-    }
-    return 0;
-}
-
-static int manual_state(int fan) {
+static int fan_mode(int fan) {
     int ok = 0;
     if (is_apple_silicon()) {
         const char *key = mode_key(fan);
         if (!key) return -1;
         double mode = smc_number(key, &ok);
-        return ok && (mode == 0 || mode == 1) ? (int)mode : -1;
+        return ok && (mode == 0 || mode == 1 || mode == 3) ? (int)mode : -1;
     }
     double mask = smc_number("FS! ", &ok);
     return ok && mask >= 0 && mask <= 65535 ? ((int)mask >> fan) & 1 : -1;
@@ -278,16 +268,19 @@ int main(int argc, char **argv) {
         }
         return cmd_curve(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), argc == 7 ? atoi(argv[6]) : 10);
     }
-    if (argc == 4 && strcmp(argv[1], "set") == 0) {
+    if (argc == 4 && (!strcmp(argv[1], "set") || !strcmp(argv[1], "adjust"))) {
+        if (strlen(argv[2]) != 1 || strspn(argv[2], "0123456789") != 1 ||
+            strlen(argv[3]) > 5 || strspn(argv[3], "0123456789") != strlen(argv[3])) return 2;
         int fan = atoi(argv[2]);
         int rpm = atoi(argv[3]);
         if (fan < 0 || fan > 9 || rpm < 100 || rpm > 20000) { printf("ERR args\n"); return 2; }
-        return cmd_set(fan, rpm);
+        return cmd_set(fan, rpm, !strcmp(argv[1], "adjust"));
     }
     if (argc == 3 && strcmp(argv[1], "auto") == 0) {
+        if (strlen(argv[2]) != 1 || strspn(argv[2], "0123456789") != 1) return 2;
         int fan = atoi(argv[2]);
         if (fan < 0 || fan > 9) { printf("ERR args\n"); return 2; }
-        if (set_auto(fan) != 0) { printf("ERR restore auto\n"); return 1; }
+        if (restore_auto(fan) != 0) { printf("ERR restore auto\n"); return 1; }
         printf("OK fan%d auto\n", fan);
         return 0;
     }
@@ -296,6 +289,6 @@ int main(int argc, char **argv) {
         printf("ERR exec /usr/sbin/purge\n");
         return 1;
     }
-    printf("usage: macmeter-fanctl status | set <fan> <rpm> | auto <fan> | curve <sensor> <low> <high> <count> [slope_tenths] | purge\n");
+    printf("usage: macmeter-fanctl status | set <fan> <rpm> | adjust <fan> <rpm> | auto <fan> | curve <sensor> <low> <high> <count> [slope_tenths] | purge\n");
     return 2;
 }

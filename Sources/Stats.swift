@@ -47,8 +47,7 @@ struct FanInfo: Identifiable, Equatable {
     let max: Double
     /// 当前目标转速（若可读）
     var target: Double?
-    /// 是否处于手动模式（FS! 位掩码）
-    var forced: Bool
+    var mode: FanMode
     var validRange: Bool { min >= 100 && max > min && max <= 16000 }
 }
 
@@ -205,8 +204,8 @@ final class SystemMonitor: ObservableObject {
         return key
     }
     var curveAvailable: Bool {
-        fanCapability && helperInstalled && (!helperOutdated || curve.range.slopeTenths == 10) && !panel.fans.isEmpty &&
-            panel.fans.allSatisfy(\.validRange) && controlledFans.isEmpty
+        fanCapability && helperInstalled && !helperInstalling && !panel.fans.isEmpty &&
+            panel.fans.allSatisfy { $0.validRange && $0.mode.managedBySystem } && controlledFans.isEmpty
     }
     private var lastCPULoad: [(used: Int, total: Int)] = []
     private var lastCPUSums: (user: Int, system: Int, total: Int) = (0, 0, 0)
@@ -222,6 +221,11 @@ final class SystemMonitor: ObservableObject {
     private var lastProcSamples: [pid_t: (cpuNS: UInt64, memMB: Double, t: Date)] = [:]
     /// SMC 瞬时读取失败时的粘性数据（保留上次好值，防止 UI 闪断）
     private var lastGoodFans: [FanInfo] = []
+    // 可保留转速供显示，不能据此授权新的控制会话。
+    private var unavailableFans: [FanInfo] {
+        lastGoodFans.map { FanInfo(name: $0.name, rpm: $0.rpm, min: $0.min, max: $0.max,
+                                   target: nil, mode: .unknown) }
+    }
     private var lastGoodTemps: [SensorReading] = []
     /// 完整温度列表最多每 2 秒扫描一次。
     private var lastFullTempScan: Date = .distantPast
@@ -778,7 +782,7 @@ final class SystemMonitor: ObservableObject {
     private func refreshFans(barOnly: Bool = false) -> [FanInfo] {
         // 首次启动 SMC 偶发打开失败：立即重试打开，而不是直接放弃（否则风扇卡片永远不出现）
         if !smc.opened { smc.ensureOpen() }
-        guard smc.opened else { return lastGoodFans }
+        guard smc.opened else { return unavailableFans }
         func readAll() -> [FanInfo] {
             let n = smc.fanCount()
             guard n > 0 else { return [] }
@@ -803,32 +807,20 @@ final class SystemMonitor: ObservableObject {
                 //    不能再用严格 >= min，否则 M 系列风扇永远被判无效而不显示。
                 //    保留 10% 容差：既能容纳抖动，又能挡住过渡期异常值。
                 if rpm > 0, base.min > 0, rpm < base.min * 0.9 { return [] }
-                var tgt = barOnly ? nil : smc.fanTarget(i)
-                if let t = tgt, t < base.min {
-                    // SMC 模式切换瞬间 F?Tg 可能读到 0：低于 min 视为无效，用上次好值兜底
-                    tgt = lastGoodFans.first(where: { $0.id == base.name })?.target
-                }
-                // 手动模式判定：M 系列读 F?Md/F?md，Intel 读 FS! 掩码。
-                // 读取失败（nil）时沿用上次值，避免瞬时读失败把手动误显示成自动。
-                let forced: Bool
-                if barOnly {
-                    forced = false
-                } else if let m = smc.fanIsManual(i) {
-                    forced = m
-                } else {
-                    forced = lastGoodFans.first(where: { $0.id == base.name })?.forced ?? false
-                }
-                // 写入保护期：SMC 读回滞后 2~3 秒，用共享草稿钉住手动状态与目标转速，
-                // 避免写入后的过渡帧把徽章 / 大数字 / 滑块闪回自动态（Intel 版同步写入无此问题）。
-                var finalTarget = tgt
-                var finalForced = forced
-                if let guardState = fanWriteGuard(base.name) {
-                    finalForced = guardState.forced
-                    finalTarget = guardState.target
+                var mode: FanMode = barOnly ? .unknown : smc.fanMode(i)
+                var target: Double?
+                if !barOnly, let pending = fanWriteGuard(base.name), mode != .unknown {
+                    mode = pending.forced ? .manual : .automatic
+                    if pending.forced { target = pending.target }
+                } else if mode == .manual {
+                    if let value = smc.fanTarget(i), value >= base.min, value <= base.max {
+                        target = value
+                    }
+                } else if mode.managedBySystem {
+                    controlledFans.remove(i)
                 }
                 result.append(FanInfo(name: base.name, rpm: rpm, min: base.min, max: base.max,
-                                      target: finalTarget,
-                                      forced: finalForced))
+                                      target: target, mode: mode))
             }
             return result
         }
@@ -840,9 +832,9 @@ final class SystemMonitor: ObservableObject {
         }
         // 仍失败：保留上次好数据（粘性值），避免菜单栏/卡片闪断消失
         if result.isEmpty && !lastGoodFans.isEmpty {
-            return lastGoodFans
+            return unavailableFans
         }
-        // barOnly 模式（target/forced 为占位值）不回写粘性缓存，
+        // barOnly 模式（target/mode 为占位值）不回写粘性缓存，
         // 避免污染面板重开时的兜底数据
         if !result.isEmpty && !barOnly { lastGoodFans = result }
         return result
@@ -856,7 +848,7 @@ final class SystemMonitor: ObservableObject {
         FileManager.default.isExecutableFile(atPath: Self.helperPath)
     }
 
-    // 旧版工具可能仍能调速，因此不能仅用 fanCapability 判断是否提供更新。
+    // 已安装但版本过低时提供更新，而非重复安装。
     var fanHelperAction: String {
         if !helperInstalled { return L("Install helper") }
         return helperOutdated ? L("Update helper") : L("Reinstall helper")
@@ -884,7 +876,7 @@ final class SystemMonitor: ObservableObject {
     private var _canControlFans: Bool?
     /// 发布给 UI 的能力标志（安装辅助工具后更新）
     @Published var fanCapability: Bool = false
-    /// 旧版辅助工具不支持独立斜率。
+    /// 旧版辅助工具无法区分系统接管、外部手动与未识别的模式。
     @Published var helperOutdated = false
 
     var canControlFans: Bool {
@@ -893,8 +885,8 @@ final class SystemMonitor: ObservableObject {
         let isAS = isAppleSilicon
         if helperInstalled, let status = Self.runHelper(["status"]) {
             let flags = status.split(whereSeparator: { $0.isWhitespace })
-            helperOutdated = !flags.contains("curve=2")
-            guard !helperOutdated || flags.contains("curve=1") else {
+            helperOutdated = !flags.contains("curve=3")
+            guard !helperOutdated else {
                 _canControlFans = false
                 return false
             }
@@ -938,10 +930,17 @@ final class SystemMonitor: ObservableObject {
         helperInstalling = true
         helperInstallResult = "安装中…（请在弹出的窗口输入开机密码）"
         DispatchQueue.global(qos: .userInitiated).async {
-            let script = "mkdir -p /usr/local/bin && cp '\(src)' /usr/local/bin/macmeter-fanctl && chown root:wheel /usr/local/bin/macmeter-fanctl && chmod 4755 /usr/local/bin/macmeter-fanctl"
+            // 通过 argv 传递应用路径，避免引号等字符进入 AppleScript 或 shell 语法。
+            let script = """
+            on run argv
+                set srcPath to quoted form of (item 1 of argv)
+                set cmd to "/bin/mkdir -p /usr/local/bin && /usr/bin/install -o root -g wheel -m 4755 " & srcPath & " /usr/local/bin/macmeter-fanctl"
+                do shell script cmd with prompt "MacMeter 需要安装辅助工具（请输入开机密码）" with administrator privileges
+            end run
+            """
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", "do shell script \"\(script)\" with prompt \"MacMeter 需要安装辅助工具（请输入开机密码）\" with administrator privileges"]
+            p.arguments = ["-e", script, src]
             // 干净环境：防止继承沙箱代理变量导致子进程 exec 被拦截
             p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/Users/" + NSUserName(), "USER": NSUserName()]
             var ok = false
@@ -965,7 +964,8 @@ final class SystemMonitor: ObservableObject {
     /// 授权弹窗失败时的备用方案：把等价的安装命令复制到剪贴板，用户可在终端手动执行
     func copyHelperInstallCommand() {
         guard let src = Bundle.main.path(forResource: "macmeter-fanctl", ofType: nil) else { return }
-        let cmd = "sudo mkdir -p /usr/local/bin && sudo cp '\(src)' /usr/local/bin/macmeter-fanctl && sudo chown root:wheel /usr/local/bin/macmeter-fanctl && sudo chmod 4755 /usr/local/bin/macmeter-fanctl"
+        let path = src.replacingOccurrences(of: "'", with: "'\\''")
+        let cmd = "sudo /bin/mkdir -p /usr/local/bin && sudo /usr/bin/install -o root -g wheel -m 4755 '\(path)' /usr/local/bin/macmeter-fanctl"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
     }
@@ -988,19 +988,22 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    func externallyControlled(_ index: Int) -> Bool {
-        panel.fans.indices.contains(index) && panel.fans[index].forced && !controlledFans.contains(index)
+    func ownsFan(_ index: Int) -> Bool { controlledFans.contains(index) }
+
+    func canEditFan(_ index: Int) -> Bool {
+        guard fanCapability, !helperInstalling, !curve.active, panel.fans.indices.contains(index) else { return false }
+        let fan = panel.fans[index]
+        return fan.validRange && (fan.mode.managedBySystem || (fan.mode == .manual && ownsFan(index)))
     }
 
     /// 设置风扇目标转速（须在 min~max 区间内）
     @discardableResult
     func setFanTarget(index: Int, rpm: Double) -> Bool {
-        guard !curve.active, fanCapability, helperInstalled, panel.fans.indices.contains(index),
-              !externallyControlled(index) else { return false }
+        guard canEditFan(index), helperInstalled else { return false }
         let info = panel.fans[index]
         guard info.validRange, rpm >= info.min, rpm <= info.max, rpm.isFinite, rpm <= 16000,
-              controlledFans.contains(index) || smc.fanIsManual(index) == false else { return false }
-        let ok = Self.runHelper(["set", "\(index)", "\(Int(rpm.rounded()))"]) != nil
+              ownsFan(index) || smc.fanMode(index).managedBySystem else { return false }
+        let ok = Self.runHelper([ownsFan(index) ? "adjust" : "set", "\(index)", "\(Int(rpm.rounded()))"]) != nil
         if ok {
             // 写入成功后 SMC 读回仍滞后，先钉住期望状态；
             // 紧随的 refresh() 会读到过渡态旧值，由保护期挡在 UI 之外。
@@ -1014,8 +1017,8 @@ final class SystemMonitor: ObservableObject {
     /// 恢复风扇自动模式
     @discardableResult
     func restoreFanAuto(index: Int) -> Bool {
-        guard !curve.active, fanCapability, helperInstalled, panel.fans.indices.contains(index),
-              !externallyControlled(index) else { return false }
+        guard !curve.active, !helperInstalling, fanCapability, helperInstalled,
+              panel.fans.indices.contains(index), ownsFan(index) else { return false }
         let info = panel.fans[index]
         let ok = Self.runHelper(["auto", "\(index)"]) != nil
         if ok {

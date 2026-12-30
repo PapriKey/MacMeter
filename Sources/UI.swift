@@ -86,7 +86,6 @@ struct ModuleCard<Content: View>: View {
     let color: Color
     var onOpen: (() -> Void)? = nil
     @ViewBuilder var content: Content
-    @State private var hovering = false
 
     var body: some View {
         let card = VStack(alignment: .leading, spacing: 10) {
@@ -101,21 +100,17 @@ struct ModuleCard<Content: View>: View {
                 if onOpen != nil {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(hovering ? color : Palette.subGray)
+                        .foregroundColor(Palette.subGray)
                 }
             }
             content
         }
         .padding(14)
         .dataSurface()
-        .overlay(RoundedRectangle(cornerRadius: 17, style: .continuous)
-            .strokeBorder(hovering && onOpen != nil ? color.opacity(0.55) : .clear, lineWidth: 1))
-        .contentShape(RoundedRectangle(cornerRadius: 17))
-        .onHover { if onOpen != nil { hovering = $0 } }
 
         if let onOpen = onOpen {
             Button(action: onOpen) { card }
-                .buttonStyle(PressScaleStyle())
+                .buttonStyle(GlassHoverStyle(shape: RoundedRectangle(cornerRadius: 17, style: .continuous)))
         } else {
             card
         }
@@ -220,7 +215,7 @@ struct RootView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 10) {
                     if !MonitorModule.allCases.contains(where: { settings.isEnabled($0) && ($0 != .fans || monitor.hasFans) }) {
-                        Button(L("Display modules")) { openDetail(.settings) }
+                        Button(L("Display modules")) { openDetail(.settings) }.glassAction()
                             .padding(.top, 24)
                     }
                     if settings.isEnabled(.overview) { overviewGrid }
@@ -330,7 +325,8 @@ struct RootView: View {
                 .help(L("Quit MacMeter"))
             }
             .padding(.horizontal, 5).padding(.vertical, 2)
-            .navigationGlass(Capsule(), interactive: false)
+            .buttonStyle(GlassHoverStyle(shape: Circle()))
+            .dataSurface(radius: 15)
         }
         .buttonStyle(.plain)
         .font(.system(size: 15, weight: .medium))
@@ -409,7 +405,7 @@ struct RootView: View {
 
     private func overviewButton(_ page: DetailPage, @ViewBuilder content: () -> some View) -> some View {
         Button(action: { openDetail(page) }) { content() }
-            .buttonStyle(PressScaleStyle())
+            .buttonStyle(GlassHoverStyle(shape: RoundedRectangle(cornerRadius: 18, style: .continuous)))
     }
 
     private func overviewTile<Bottom: View>(label: String, color: Color, icon: String,
@@ -446,7 +442,6 @@ struct RootView: View {
         }
         .padding(10)
         .dataSurface(radius: 18)
-        .contentShape(RoundedRectangle(cornerRadius: 18))
     }
 
     private var cpuSub: String {
@@ -587,133 +582,87 @@ struct RootView: View {
     }
 }
 
-// MARK: - 按压缩放按钮样式（点击动画）
-
-struct PressScaleStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
-            .opacity(configuration.isPressed ? 0.92 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-/// 纯 SwiftUI 自绘滑杆（截图青色粗轨道版式）——替代 NSSlider，规避 NSView 布局 NaN 陷阱
-struct FanSlider: View {
-    let min: Double
-    let max: Double
-    @Binding var value: Double
-    var onCommit: () -> Void
-
-    var body: some View {
-        GeometryReader { geo in
-            let span = (max - min) > 1 ? (max - min) : 1
-            let frac = Swift.min(Swift.max((value - min) / span, 0), 1)
-            ZStack(alignment: .leading) {
-                Capsule().fill(Palette.track)
-                Capsule()
-                    .fill(LinearGradient(colors: [Palette.cyan.opacity(0.7), Palette.cyan],
-                                         startPoint: .leading, endPoint: .trailing))
-                    .frame(width: geo.size.width * CGFloat(frac))
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 22, height: 22)
-                    .shadow(color: Palette.navy.opacity(0.25), radius: 3, y: 1)
-                    .overlay(Circle().strokeBorder(Palette.cyan, lineWidth: 3))
-                    .offset(x: geo.size.width * CGFloat(frac) - 11)
-            }
-            .frame(height: 22)
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                let f = Swift.min(Swift.max(v.location.x / Swift.max(geo.size.width, 1), 0), 1)
-                value = min + span * f
-            }.onEnded { _ in
-                onCommit()
-            })
-        }
-        .frame(height: 22)
-    }
-}
-
-// MARK: - 单风扇控制行（滑杆调速 + 自动按钮）
+// MARK: - 单风扇调速
 
 struct FanControlRow: View {
     let fan: FanInfo
+    let color: Color
+    let editable: Bool
+    let owned: Bool
+    let curveActive: Bool
     var onApply: (Double) -> Bool
     var onAuto: () -> Bool
-    // 拖动只更新本行。提交后由 monitor 的写入保护期处理硬件回读延迟。
-    @State private var pendingRPM: Double?
+    @State private var draft: Double?
     @State private var applyFailed = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var displayedRPM: Double {
-        pendingRPM ?? (fan.forced ? fan.target ?? fan.rpm : fan.rpm)
+    private var stateText: String {
+        switch fan.mode {
+        case .automatic, .system: return L("System auto")
+        case .unknown: return L("Mode unavailable")
+        case .manual:
+            if curveActive { return L("Curve control") }
+            return owned ? L("Manual") : L("External control")
+        }
     }
 
     var body: some View {
-        VStack(spacing: 8) {
-            // 状态行：风扇名 + 徽章 + 当前转速
-            HStack(alignment: .firstTextBaseline) {
-                Text(fan.name).font(.system(size: 11)).foregroundColor(Palette.subGray)
-                if fan.forced {
-                    Pill(text: L("Manual"), color: Palette.power)
-                } else {
-                    Pill(text: L("Auto"), color: Palette.mem)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle().fill(color).frame(width: 6, height: 6)
+                Text(fan.name).font(.system(size: 13, weight: .medium))
+                Text(stateText).font(.system(size: 11)).foregroundColor(Palette.subGray)
+                Spacer(minLength: 2)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(String(format: "%.0f", fan.rpm))
+                        .font(.system(size: 17, weight: .semibold, design: .rounded)).monospacedDigit()
+                    Text("RPM").font(.system(size: 11, weight: .medium)).foregroundColor(Palette.subGray)
                 }
-                if applyFailed {
-                    Pill(text: L("Write failed"), color: Palette.tempRed)
+                if editable {
+                    Button {
+                        applyFailed = false
+                        draft = draft == nil ? max(fan.min, min(fan.max, fan.target ?? fan.rpm)) : nil
+                    } label: {
+                        Image(systemName: draft == nil ? "slider.horizontal.3" : "chevron.up")
+                            .frame(width: 24, height: 23).contentShape(Rectangle())
+                    }
+                    .buttonStyle(GlassHoverStyle(shape: Circle())).foregroundColor(Palette.subGray)
+                    .help(L("Manual target")).accessibilityLabel(L("Manual target"))
                 }
-                Spacer()
-                Text(String(format: "%.0f RPM", fan.rpm))
-                    .font(.system(size: 15, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundColor(Palette.navy)
             }
-            // 目标大数字 + 恢复自动按钮
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(pendingRPM != nil || fan.forced ? L("Manual target") : L("Current speed"))
-                        .font(.system(size: 10.5)).foregroundColor(Palette.subGray)
-                    Text(String(format: "%.0f RPM", displayedRPM))
-                        .font(.system(size: 24, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundColor(Palette.navy)
-                }
-                Spacer()
-                Button(action: {
-                    applyFailed = !onAuto()
-                }) {
-                    Label(L("Restore auto"), systemImage: "arrow.clockwise")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(Capsule().fill(fan.forced ? Palette.power : Palette.mem))
-                }
-                .buttonStyle(PressScaleStyle())
+            if editable, let value = draft {
+                HStack {
+                    Text(L("Manual target"))
+                    Text(String(format: "%.0f RPM", value)).monospacedDigit().fontWeight(.semibold)
+                    Spacer()
+                    Button(L("Cancel")) { draft = nil; applyFailed = false }.glassAction()
+                    Button(L("Apply")) {
+                        applyFailed = !onApply(value)
+                        if !applyFailed { draft = nil }
+                    }.glassAction().tint(Palette.cpu)
+                }.controlSize(.small).font(.system(size: 12))
+                HStack(spacing: 9) {
+                    Text(String(format: "%.0f", fan.min))
+                    Slider(value: Binding(get: { draft ?? value }, set: { draft = $0.rounded() }),
+                           in: fan.min...fan.max)
+                        .controlSize(.small).accessibilityLabel(L("Manual target"))
+                    Text(String(format: "%.0f", fan.max))
+                }.font(.caption).monospacedDigit().foregroundColor(Palette.subGray)
+            } else if owned && !curveActive {
+                HStack {
+                    if let target = fan.target {
+                        Text(String(format: "%@  %.0f RPM", L("target"), target)).monospacedDigit()
+                    }
+                    Spacer()
+                    Button(L("Restore auto")) { applyFailed = !onAuto() }.glassAction().controlSize(.small)
+                }.font(.caption).foregroundColor(Palette.subGray)
             }
-            FanSlider(min: fan.min, max: max(fan.max, fan.min + 4),
-                      value: Binding(get: { displayedRPM }, set: { pendingRPM = $0.rounded() })) {
-                guard let rpm = pendingRPM else { return }
-                applyFailed = !onApply(rpm)
-                pendingRPM = nil
-            }
-            // 三胶囊：最低 / 目标（高亮）/ 最高
-            HStack(spacing: 6) {
-                Pill(text: String(format: "%@ %.0f", L("min"), fan.min), color: Palette.subGray)
-                Spacer()
-                Text(String(format: "%@ %.0f RPM", L(pendingRPM != nil || fan.forced ? "target" : "Current speed"), displayedRPM))
-                    .font(.system(size: 11, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundColor(Palette.cyan)
-                    .padding(.horizontal, 10).padding(.vertical, 4)
-                    .background(Capsule().fill(Palette.cyan.opacity(0.14)))
-                Spacer()
-                Pill(text: String(format: "%@ %.0f", L("max"), fan.max), color: Palette.subGray)
+            if applyFailed {
+                Text(L("Write failed")).font(.caption).foregroundColor(Palette.tempRed)
             }
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.track))
+        .foregroundColor(Palette.navy)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: draft != nil)
     }
 }
 
