@@ -133,6 +133,7 @@
 "Current updates every refresh — small values are normal on a full battery" = "Current updates every refresh — small values are normal on a full battery";
 "Temperature alert" = "Temperature alert";
 "Launch at login" = "Launch at login";
+"Login update failed" = "Could not update the login item. Check write access to the LaunchAgents folder.";
 "Move the app to /Applications for reliable auto-start" = "Move the app to /Applications for reliable auto-start";
 "Write failed" = "Write failed";
 "Purge completed" = "Purge completed";

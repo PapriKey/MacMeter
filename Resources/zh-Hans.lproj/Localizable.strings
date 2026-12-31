@@ -133,6 +133,7 @@
 "Current updates every refresh — small values are normal on a full battery" = "电流随每次刷新实时更新——满电插电时数值很小是正常的";
 "Temperature alert" = "温度告警";
 "Launch at login" = "开机自启";
+"Login update failed" = "无法更新开机自启，请检查登录任务目录的写入权限。";
 "Move the app to /Applications for reliable auto-start" = "建议先把 MacMeter 安装到「应用程序」文件夹，开机自启才稳定生效";
 "Write failed" = "写入失败";
 "Purge completed" = "清理完成";

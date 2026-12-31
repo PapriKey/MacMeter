@@ -55,9 +55,12 @@ struct SettingsView: View {
             }
             group(L("System")) {
                 row(L("Launch at login"), "power", color: Palette.mem) {
-                    toggle(L("Launch at login"), $settings.launchAtLogin)
+                    toggle(L("Launch at login"), Binding(get: { settings.launchAtLogin },
+                                                         set: settings.setLaunchAtLogin))
                 }
-                if settings.launchAtLogin && !Bundle.main.bundleURL.path.hasPrefix("/Applications") {
+                if settings.loginUpdateFailed {
+                    note(L("Login update failed"))
+                } else if settings.launchAtLogin && !Bundle.main.bundleURL.path.hasPrefix("/Applications") {
                     note(L("Move the app to /Applications for reliable auto-start"))
                 }
                 row(L("Temperature alert"), "bell.fill", color: Palette.power) {

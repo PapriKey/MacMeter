@@ -1,46 +1,38 @@
 import Foundation
 import Combine
-import ServiceManagement
 
-func applyLaunchAtLogin(_ enabled: Bool) {
-    let agentPath = "/Users/" + NSUserName() + "/Library/LaunchAgents/com.healer.macmeter.plist"
-    let fm = FileManager.default
-    if enabled {
-        let execPath = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/MacMeter").path
-        let plist = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key><string>com.healer.macmeter</string>
-            <key>ProgramArguments</key>
-            <array><string>\(execPath)</string></array>
-            <key>RunAtLoad</key><true/>
-            <key>KeepAlive</key><false/>
-        </dict>
-        </plist>
-        """
-        try? plist.write(to: URL(fileURLWithPath: agentPath), atomically: true, encoding: .utf8)
-        _ = runLaunchctl(["load", agentPath])
-    } else {
-        _ = runLaunchctl(["unload", agentPath])
-        try? fm.removeItem(atPath: agentPath)
+struct LoginAgent {
+    static let label = "com.healer.macmeter"
+    static let current = LoginAgent(
+        file: FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(label).plist"),
+        executable: Bundle.main.executableURL
+    )
+
+    let file: URL
+    let executable: URL?
+    var enabled: Bool { FileManager.default.fileExists(atPath: file.path) }
+
+    // launchd 在下次登录时读取此文件。当前会话中 load 会立即再启动一个进程，
+    // unload 则可能终止由登录任务启动的当前实例。
+    func setEnabled(_ enabled: Bool) throws {
+        let fm = FileManager.default
+        if !enabled {
+            if self.enabled { try fm.removeItem(at: file) }
+            return
+        }
+        guard let executable = executable else { throw CocoaError(.fileNoSuchFile) }
+        let job: [String: Any] = [
+            "Label": Self.label,
+            "ProgramArguments": [executable.path],
+            "RunAtLoad": true,
+            "KeepAlive": false,
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0)
+        try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: file, options: .atomic)
     }
 }
-
-func runLaunchctl(_ args: [String]) -> Bool {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    p.arguments = args
-    p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/Users/" + NSUserName(), "USER": NSUserName()]
-    do {
-        try p.run()
-        p.waitUntilExit()
-        return p.terminationStatus == 0
-    } catch { return false }
-}
-
-// MARK: - 设置存储（UserDefaults 持久化）
 
 // MARK: - 监控模块定义
 
@@ -122,13 +114,17 @@ final class SettingsStore: ObservableObject {
             if bootstrapped { UserDefaults.standard.set(tempAlertThreshold, forKey: "tempAlertThreshold") }
         }
     }
-    /// 开机自启
-    @Published var launchAtLogin: Bool {
-        didSet {
-            if bootstrapped {
-                UserDefaults.standard.set(launchAtLogin, forKey: "launchAtLogin")
-                applyLaunchAtLogin(launchAtLogin)
-            }
+    @Published private(set) var launchAtLogin: Bool
+    @Published private(set) var loginUpdateFailed = false
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            try LoginAgent.current.setEnabled(enabled)
+            launchAtLogin = enabled
+            loginUpdateFailed = false
+        } catch {
+            launchAtLogin = LoginAgent.current.enabled
+            loginUpdateFailed = true
         }
     }
 
@@ -181,7 +177,7 @@ final class SettingsStore: ObservableObject {
         tempAlertEnabled = d.bool(forKey: "tempAlertEnabled")
         let th = d.integer(forKey: "tempAlertThreshold")
         tempAlertThreshold = (th >= 70 && th <= 100) ? th : 90
-        launchAtLogin = d.bool(forKey: "launchAtLogin")
+        launchAtLogin = LoginAgent.current.enabled
         if !d.bool(forKey: "stackedBar") {
             d.set(Array(barItems), forKey: "barItems")
             d.set(true, forKey: "stackedBar")

@@ -182,3 +182,28 @@ assert(targetData == Data([0x0B, 0xB8, 0, 0]))
 lease.cancel()
 assert(!FileManager.default.fileExists(atPath: path) && !lease.write([4200, 0]))
 print("MacFanControl readiness, manual targets, cancellation and recovery checks passed.")
+
+// 在临时目录验证自启配置，测试不会改动用户的 LaunchAgents。
+func checkLoginAgent() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    let file = root.appendingPathComponent("LaunchAgents/com.healer.macmeter.plist")
+    let executable = root.appendingPathComponent("A & B/MacMeter.app/Contents/MacOS/MacMeter")
+    let agent = LoginAgent(file: file, executable: executable)
+    assert(!agent.enabled)
+    try agent.setEnabled(false)
+    for _ in 0..<3 {
+        try agent.setEnabled(true)
+        assert(agent.enabled)
+        let data = try Data(contentsOf: file)
+        let job = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        assert(job?["Label"] as? String == "com.healer.macmeter")
+        assert(job?["ProgramArguments"] as? [String] == [executable.path])
+        assert(job?["RunAtLoad"] as? Bool == true && job?["KeepAlive"] as? Bool == false)
+        try agent.setEnabled(false)
+        assert(!agent.enabled)
+    }
+}
+try checkLoginAgent()
+print("Launch at login configuration and repeated toggles passed.")
