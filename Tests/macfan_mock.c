@@ -9,6 +9,7 @@
 #include <fcntl.h>
 
 typedef struct { int pid, flag, mode[2]; float rpm[2], temp; int reject, fault; } State;
+enum { REJECT_AUTO = 1, FAIL_AUTO_READ_ONCE = 2 };
 static State *s;
 uint32_t IOServiceGetMatchingService(uint32_t port, void *arg) { return 1; }
 void *IOServiceMatching(const char *name) { return (void*) 1; }
@@ -44,11 +45,16 @@ int IOConnectCallStructMethod(uint32_t conn, uint32_t selector, unsigned char *i
         out[28] = scalar ? 1 : 4;
         memcpy(out+32, scalar ? " 8iu" : " tlf", 4);
     } else if (in[42] == 5) {
+        if (mode && val == 3 && s->fault == FAIL_AUTO_READ_ONCE) {
+            s->fault = 0;
+            out[40] = 0x86;
+            return 0;
+        }
         if (scalar) out[48] = val;
         else memcpy(out+48, &val, 4);
     } else if (in[42] == 6) {
         if (mode && in[48] == 1 && s->reject && !s->flag) { out[40] = 0x82; return 0; }
-        if (mode && in[48] == 0 && s->fault) { out[40] = 0x86; return 0; }
+        if (mode && in[48] == 0 && s->fault == REJECT_AUTO) { out[40] = 0x86; return 0; }
         if (mode) s->mode[fan] = in[48] ? 1 : 3;
         else if (!strcmp(k,"Ftst")) s->flag = in[48];
         else if (!strcmp(k+2,"Tg")) memcpy(&s->rpm[fan],in+48,4);

@@ -68,6 +68,38 @@ assert runner.wait(timeout=4) == 0
 restored()
 print("Below-threshold release, re-acquisition and app lock release passed")
 
+# Keep the same session and lease across each return to standby.
+def check_rearm():
+    until(lambda s: s[1:6] == (0, 3, 3, 0, 0) and s[8] == 0)
+    struct.pack_into("f", state, 24, 65)
+    until(lambda s: s[2:4] == (1, 1) and min(s[4:6]) > 0)
+    lease.close()
+    assert runner.wait(timeout=4) == 0
+    restored()
+
+lease, runner = begin()
+until(lambda s: s[5] > 0)
+struct.pack_into("i", state, 32, 2)  # Fail the first mode read after release.
+struct.pack_into("f", state, 24, 50)
+check_rearm()
+print("Curve re-armed after a transient mode read failure")
+
+lease, runner = begin(reject=1)
+until(lambda s: s[1] == 1)  # Still waiting for the diagnostic unlock.
+struct.pack_into("f", state, 24, 50)
+check_rearm()
+print("Curve re-armed after cooling during acquisition")
+
+lease, runner = begin(fault=1)
+until(lambda s: s[5] > 0)
+struct.pack_into("f", state, 24, 50)
+assert runner.wait(timeout=5) == 3
+lease.close()
+struct.pack_into("i", state, 32, 0)
+assert subprocess.run([exe, "restore"]).returncode == 0
+restored()
+print("Persistent release failure still stops the curve")
+
 def manual(targets):
     state[:] = layout.pack(0, 0, 3, 3, 0, 0, 65, 1, 0)
     f = open("mock-"+token, "w+b", buffering=0)
