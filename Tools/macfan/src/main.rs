@@ -219,20 +219,8 @@ fn worker(session: Session, lease: File, parent: u32, mut guard: UnixStream) -> 
         } else {
             manual_targets(&lease, &fans)?
         };
-        if targets.iter().all(|rpm| *rpm == 0.) {
-            if let Some(c) = controller.take() {
-                drop(c);
-                if !verify(&smc, &fans) {
-                    return Err(UNVERIFIED);
-                }
-                owned = 0;
-                guard.write_all(&[owned]).map_err(|_| 1)?;
-                last.fill(0.);
-            }
-            if session.curve.is_none() {
-                return Ok(());
-            }
-        } else {
+        let mut release = targets.iter().all(|rpm| *rpm == 0.);
+        if !release {
             if controller.is_none() {
                 if !automatic(&smc, &fans) {
                     return Err(1);
@@ -241,7 +229,7 @@ fn worker(session: Session, lease: File, parent: u32, mut guard: UnixStream) -> 
             }
             let c = controller.as_ref().unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
-            for (index, f) in fans.iter().enumerate() {
+            'apply: for (index, f) in fans.iter().enumerate() {
                 if !live() {
                     return Ok(());
                 }
@@ -282,7 +270,9 @@ fn worker(session: Session, lease: File, parent: u32, mut guard: UnixStream) -> 
                     }
                     let t = temperature()?;
                     if session.curve.is_some_and(|curve| t <= curve.low) {
-                        return Ok(());
+                        // Cancel the pending command and return to curve standby.
+                        release = true;
+                        break 'apply;
                     }
                     if Instant::now() >= deadline {
                         return Err(REJECTED);
@@ -308,6 +298,23 @@ fn worker(session: Session, lease: File, parent: u32, mut guard: UnixStream) -> 
                     guard.write_all(&[owned]).map_err(|_| 1)?;
                 }
                 last[index] = rpm;
+            }
+        }
+        if release {
+            if let Some(c) = controller.take() {
+                drop(c);
+                // Keep the supervisor armed until three consecutive reads confirm
+                // automatic control. Only retry the read-only check for curves.
+                let attempts = if session.curve.is_some() { 3 } else { 1 };
+                if !(0..attempts).any(|_| verify(&smc, &fans)) {
+                    return Err(UNVERIFIED);
+                }
+                owned = 0;
+                guard.write_all(&[owned]).map_err(|_| 1)?;
+                last.fill(0.);
+            }
+            if session.curve.is_none() {
+                return Ok(());
             }
         }
         // Stop before the controller's periodic reassertion if macOS takes over.
